@@ -1,53 +1,58 @@
-# DISAMAR-GPU (`swath_v2`)
+# disamar-gpu (`swath_v2`)
 
-Single-binary C++/CUDA + `libhdf5` O2-A / O2-B radiative transfer and Aerosol Layer Height (ALH) optimal estimation engine for full-orbit Sentinel-5P TROPOMI granules.
+Standalone C++/CUDA + `libhdf5` radiative transfer and Optimal Estimation (OE) retrieval engine for Sentinel-5P TROPOMI O2-A (760 nm) and O2-B (687 nm) Aerosol Layer Height (ALH).
 
-Retrieves an entire **140,367-pixel Sentinel-5P orbit** directly from compressed Level-1B NetCDF4/HDF5 into a **CF-1.8 NetCDF4 L2 product** (with formal 1-σ Rodgers OE precisions, averaging kernels, DFS, 4×4 posterior covariances, and `qa_value`) using **8-thread parallel HDF5 chunk decompression**, **exact 448-row ESA Band-6 & Band-5 CKD ISRFs on native optical-smile grids**, **per-pixel synoptic meteorology**, **joint aerosol microphysics (`SSA`, `Δz`)**, **deterministic Bi-Layer Aerosol-Above-Cloud (AAC) recovery**, **coupled two-band O2-A + O2-B retrieval**, and optional **3-Stokes `[I, Q, U]` polarized vector RT** (`0` FP64 instructions, `~550 MB` VRAM).
+Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded chunk decompression (`H5Dread_chunk` + `zlib`), performs line-by-line adding-doubling multiple scattering and analytic adjoint Rodgers OE on GPU (FP32 with Dekker–Knuth double-float accumulation, `0` FP64 instructions, `~550 MB` VRAM), and writes CF-1.8 NetCDF4 Level-2 products with 1-σ posterior uncertainties, averaging kernels, DFS, 4×4 covariances, and quality flags.
 
-| Mode / Capability | Orbit 39588 Dataset | RTX 2070 Speed | Physics / Validation Highlights |
-|---|---|---|---|
-| **Baseline (`--stokes 1`, 448-row ESA ISRF)** | Full Orbit (`140,367` px) | **`70.9 s` GPU (`1,980 px/s`)** · `73.1 s` wall | `med χ² = 26.8` (cut in half vs static ISRF), `med \|ΔALH\| = 0.412 km`, `r = 0.861` |
-| **Joint Microphysics (`--fit-ssa 1 --fit-dz 1`)** | Full Orbit (`140,367` px) | **`117.1 s` GPU (`1,199 px/s`)** · `119.1 s` wall | 8-state OE (`ALH, AOD, A0, A1, Δλ, SSA, Δz`); GSFC lidar **`+0.13 km`** (NN `-0.75 km`), App. State **`-0.36 km`** (NN `-0.72 km`), AERONET smoke `r = 0.893` |
-| **Bi-Layer Aerosol-Above-Cloud (`--bilayer 1`)** | Cloudy pixels discarded by KNMI (`115,527` px) | **`151.9 s` GPU (`760 px/s`)** · `154.3 s` wall | Recovers elevated smoke (`med z_aer = 5.90 km`) separated above low cloud decks (`med z_cld = 2.14 km`, `med DFS = 5.30`) across KNMI's ~70% cloud void |
-| **Joint O2-A + O2-B (`--l1b-b5`, Real BD5 + BD6)** | Full Orbit (`140,367` px, `7.30 GB`) | **`145.9 s` GPU (`962 px/s`)** · `153.6 s` wall | Real chlorophyll cliff (`A_760 = 0.343 → A_687 = 0.058`, 5.9× darker); Veg `σ_ALH` **1.9× tighter (`104 → 55 m`, `r = 0.904`)**; Mod-albedo dead-zone **5.4× rescue (`AK: 0.39 → 0.98`)**; `med χ²: 30.3 → 28.7`, ocean bias `12×` smaller |
-| **Polarized 3-Stokes (`--stokes 3`, `[I, Q, U]`)** | Stratified (`2,000` px) | **`25.6 s` GPU (`78.1 px/s`)** | Coulson–Dave–Sekera Rayleigh benchmark within `0.00005` (`0.02%`), `med \|ΔALH\| = 0.403 km` |
+## Benchmarks & Validation Summary (Sentinel-5P Orbit 39588, `2025-06-03`, RTX 2070)
+
+| Mode | Sample (`Orbit 39588`) | GPU Time | Wall Time (incl. HDF5) | Quantitative Metrics |
+|---|---|---|---|---|
+| **O2-A Baseline** (`--stokes 1`, 448-row ESA Band-6 ISRF) | `140,367` clear-sky px | `70.9 s` (`1,980 px/s`) | `73.1 s` | `med χ²/dof = 26.8` (vs `54.8` static ISRF), `med \|ΔALH\| = 0.412 km`, `r = 0.861` vs KNMI L2 |
+| **O2-A + Microphysics** (`--fit-ssa 1 --fit-dz 1`) | `140,367` clear-sky px | `117.1 s` (`1,199 px/s`) | `119.1 s` | 8-state OE; MPLNET lidars: GSFC `+0.13 km` (KNMI `-0.75 km`), App. State `-0.36 km` (KNMI `-0.72 km`); AERONET smoke `r = 0.893` |
+| **Joint O2-A + O2-B** (`--l1b-b5`, `7.30 GB` real BD5+BD6) | `140,367` clear-sky px | `145.9 s` (`962 px/s`) | `153.6 s` | `med χ²/dof: 30.3 → 28.7`; all-orbit `r: 0.865 → 0.891`; veg (`A_760 ≥ 0.25`) `σ_ALH: 104.4 → 54.9 m` (`A_687 = 0.058`); ocean bias `-0.31 → -0.03 km` |
+| **Bi-Layer Aerosol-Above-Cloud** (`--bilayer 1`, experimental) | `115,527` cloudy px processed; **`3,628` UV-gated AAC** (`AAI ≥ 1.5, χ² < 200`) | `151.9 s` (`760 px/s`) | `154.3 s` | Thick-cloud `z_cld` vs ESA `L2__CLOUD`: `r = 0.824` (CAL CTH, `med \|Δ\| = 0.46 km`), `r = 0.863` (CRB); NA edge continuity `r = 0.781` (`med \|Δ\| = 0.85 km`). **Requires UV `AAI` gating** (see Limitations). |
+| **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
 ---
 
 ## Requirements & Build
 
 - NVIDIA GPU + CUDA Toolkit (`nvcc`, `cublas`)
-- `libhdf5` + `libhdf5_hl` dev headers/libs (`conda install hdf5` or `sudo apt install libhdf5-dev`)
-- Python 3 + `numpy`, `matplotlib` (optional — offline plotting, meteorology fetch, and lidar validation only; **zero Python runs during retrieval**)
+- `libhdf5` + `libhdf5_hl` development headers/libraries (`conda install hdf5` or `sudo apt install libhdf5-dev`)
+- Python 3 + `numpy`, `scipy`, `matplotlib` (optional — offline meteorology fetch, plotting, and validation only; Python is not invoked during retrieval)
 
 ```bash
 ./build.sh
-# Optional override (e.g. RTX PRO 6000 Blackwell):
+# Override GPU architecture or HDF5 root if needed:
 # CUDA_ARCH=sm_120 HDF5_ROOT=/usr/lib/x86_64-linux-gnu/hdf5/serial ./build.sh
 
-# Verify 3-Stokes polarized vector RT against Coulson–Dave–Sekera (1960):
+# Verify 3-Stokes vector RT against Coulson–Dave–Sekera (1960):
 ./bin/disamar-swath-gpu --test-vector
 ```
 
-## Where to Get Sentinel-5P Data
+## Sentinel-5P Input Data
 
-Download from the free [Copernicus Data Space Ecosystem](https://browser.dataspace.copernicus.eu/):
+Sentinel-5P TROPOMI granules are available from the [Copernicus Data Space Ecosystem](https://browser.dataspace.copernicus.eu/):
 
-1. Open **Search** → **Sentinel-5P** → **TROPOMI** and pick a date (e.g. `2025-06-03`, Orbit `39588` for North American wildfire smoke + Bolivian Andes).
-2. Download **Level-1 `RA_BD6`** (`S5P_OFFL_L1B_RA_BD6_*.nc`, ~3.6 GB).
-3. *(Optional)* Download same-orbit **Level-1 `RA_BD5`** (`S5P_OFFL_L1B_RA_BD5_*.nc`, ~3.6 GB) for coupled O2-A + O2-B retrieval (`--l1b-b5`), **Level-2 `AER_LH`** (`S5P_OFFL_L2__AER_LH_*.nc`, ~100 MB) for KNMI L2 comparison, or **Level-2 `CLOUD`** (`S5P_OFFL_L2__CLOUD_*.nc`) for external cloud masking in pure-L1B mode.
-4. *(Optional)* Fetch synoptic ECMWF/IFS temperature & pressure profiles for your orbit:
+1. Search **Sentinel-5P → TROPOMI** for a target date (e.g. `2025-06-03`, Orbit `39588`).
+2. Download **Level-1B `RA_BD6`** (`S5P_OFFL_L1B_RA_BD6_*.nc`, ~3.6 GB).
+3. Optional companion files for the same orbit:
+   - **Level-1B `RA_BD5`** (`S5P_OFFL_L1B_RA_BD5_*.nc`, ~3.6 GB) for joint O2-A + O2-B retrieval (`--l1b-b5`).
+   - **Level-2 `AER_LH`** (`S5P_OFFL_L2__AER_LH_*.nc`, ~100 MB) for paired KNMI L2 comparison (omit `--l2` for standalone pure-L1B mode).
+   - **Level-2 `CLOUD`** and **Level-2 `AER_AI`** for external cloud masking and bi-layer AAC UV gating/validation.
+4. Optional synoptic ECMWF/IFS temperature and pressure grid:
    ```bash
    python3 fetch_met.py --date 2025-06-03 --hour 18 --out data/orbit_met.metbin
    ```
 
-*(Tip: store `.nc` files on a local SSD/ext4 drive rather than a mounted Windows/network filesystem for fast parallel zlib decompression.)*
+Storing `.nc` files on local SSD/ext4 rather than a mounted network/Windows filesystem avoids I/O stalls during chunk decompression.
 
 ---
 
-## Results & Exact Commands to Reproduce
+## Reproducible Runs & Validation Figures
 
-### 1. Full-Orbit O2-A Retrieval (140,367 Pixels in 73.1 s Wall)
+### 1. Full-Orbit O2-A Retrieval (`140,367` pixels)
 
 ```bash
 mkdir -p out
@@ -64,27 +69,9 @@ python3 plot_orbit.py out/orbit_o2a.orbitout \
   --geo-png out/orbit_geo_map.png
 ```
 
-![Sentinel-5P Orbit 39588 Full-Orbit Retrieval](assets/orbit39588_geo_map.png)
+![Sentinel-5P Orbit 39588 Full-Orbit O2-A Retrieval](assets/orbit39588_geo_map.png)
 
-### 2. Deterministic Bi-Layer Aerosol-Above-Cloud (115,527 Cloudy Pixels Recovered)
-
-```bash
-./bin/disamar-swath-gpu \
-  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_*.nc \
-  --l2  /path/to/S5P_OFFL_L2__AER_LH_*.nc \
-  --met data/orbit_met.metbin \
-  --bilayer 1 --tile 128 --write-spectra 0 \
-  --nc-out out/orbit_bilayer.nc
-
-python3 plot_bilayer_aac.py \
-  out/orbit_o2a.nc \
-  out/orbit_bilayer.nc \
-  out/tier24_bilayer_aac.png
-```
-
-![Tier 2.4 Bi-Layer Aerosol-Above-Cloud Recovery](assets/tier24_bilayer_aac.png)
-
-### 3. Joint Microphysics (`SSA` + `Δz`) & Independent NASA MPLNET Lidar / AERONET Validation
+### 2. Joint Microphysics (`SSA` + `Δz`) and Ground-Truth Lidar / AERONET Validation
 
 ```bash
 ./bin/disamar-swath-gpu \
@@ -100,15 +87,15 @@ python3 validate_lidar.py out/orbit_micro.orbitout \
   --mpl-dir /path/to/mplnet_nc_dir \
   --out-png out/lidar_aeronet_validation.png
 
-# Optional: discover co-located ESA EarthCARE 355 nm HSRL spaceborne lidar overpasses anonymously
+# Optional: query ESA MAAP STAC anonymously for co-located EarthCARE ATLID overpasses
 python3 validate_earthcare.py --discover \
   --date-start 2025-06-03T18:55:00Z --date-end 2025-06-03T21:05:00Z \
   --bbox=-105,20,-50,65
 ```
 
-![Independent Ground-Truth Validation against NASA MPLNET Lidars & AERONET](assets/lidar_aeronet_validation.png)
+![Ground-Truth Validation against NASA MPLNET Lidars and AERONET](assets/lidar_aeronet_validation.png)
 
-### 4. Real Full-Orbit Joint Two-Band O2-A (Band 6) + O2-B (Band 5) Retrieval (7.30 GB L1B in 153.6 s Wall)
+### 3. Joint Two-Band O2-A (Band 6) + O2-B (Band 5) Retrieval (`140,367` pixels)
 
 ```bash
 ./bin/disamar-swath-gpu \
@@ -126,12 +113,32 @@ python3 plot_dualband.py \
   out/tier26_dualband_o2ab.png
 ```
 
-![Tier 2.6 Joint Two-Band O2-A + O2-B Vegetation Precision Gain](assets/tier26_dualband_o2ab.png)
+![Full-Orbit Joint O2-A + O2-B Retrieval](assets/tier26_dualband_o2ab.png)
 
-### 5. Pure-L1B Standalone Mode (Zero KNMI L2 Dependency) & 3-Stokes Polarized RT
+### 4. Bi-Layer Aerosol-Above-Cloud (`--bilayer 1`) Validation & Clean-Cloud Null Test
 
 ```bash
-# Omit --l2 to screen clouds & sunglint directly from raw Band-6 L1B radiances
+./bin/disamar-swath-gpu \
+  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_*.nc \
+  --l2  /path/to/S5P_OFFL_L2__AER_LH_*.nc \
+  --met data/orbit_met.metbin \
+  --bilayer 1 --tile 128 --write-spectra 0 \
+  --nc-out out/orbit_bilayer.nc
+
+python3 validate_bilayer_aac.py \
+  out/orbit_o2a.nc \
+  out/orbit_bilayer.nc \
+  /path/to/S5P_OFFL_L2__CLOUD_*.nc \
+  /path/to/S5P_OFFL_L2__AER_AI_*.nc \
+  out/bilayer_aac_validation.png
+```
+
+![Bi-Layer Aerosol-Above-Cloud Validation and Clean-Cloud Null Test](assets/bilayer_aac_validation.png)
+
+### 5. Standalone Pure-L1B Mode and 3-Stokes Polarized RT
+
+```bash
+# Omit --l2 to screen clouds and sunglint directly from Band-6 L1B radiances
 ./bin/disamar-swath-gpu \
   --l1b /path/to/S5P_OFFL_L1B_RA_BD6_*.nc \
   --met data/orbit_met.metbin \
@@ -141,19 +148,27 @@ python3 plot_dualband.py \
 
 ---
 
+## Known Limitations & Scope
+
+- **Bi-layer AAC requires independent UV absorbing-aerosol gating:** Running `--bilayer 1` on `115,527` cloudy pixels produces numerical output everywhere, but an O2-A-only two-layer forward model cannot separate an elevated smoke layer from multi-layer or geometrically thick clouds. On clean clouds (`AAI ≤ 0.0`, `N = 87,206`), `44.5%` return `AOD ≥ 0.5` (`80.4%` over Southern Ocean frontal clouds). Restricting to UV-confirmed absorbing aerosol (`S5P_OFFL_L2__AER_AI ≥ 1.5`, `χ² < 200`) leaves `3,628` valid AAC detections on Orbit 39588 (`2,510` over North America).
+- **O2-B chlorophyll fluorescence (SIF) over peak-summer vegetation:** In the joint O2-A + O2-B retrieval, dark-ocean (`-0.025 km`) and moderate-albedo (`-0.025 km`) biases are near zero, whereas dense June vegetation (`A_760 ≥ 0.25`) shows a `+0.3–0.4 km` upward ALH shift relative to O2-A-only (e.g. GSFC `+0.57 km` vs `+0.15 km` O2-A-only), consistent with unmodeled 687 nm solar-induced chlorophyll fluorescence filling in the O2-B core.
+- **Aerosol microphysics & single-orbit validation:** The default aerosol model uses a single-mode Henyey–Greenstein phase function (`g = 0.70`, `SSA = 0.95` unless `--fit-ssa 1` is enabled) and scalar RT (`--stokes 1` default; `--stokes 3` available). Quantitative validation so far covers Orbit 39588 (`2025-06-03`) against KNMI L2, ESA `L2__CLOUD`, ESA `L2__AER_AI`, 3 NASA MPLNET lidars, and 43 AERONET stations; direct spaceborne lidar curtain validation of cloudy AAC profiles awaits EarthCARE ATLID `.h5` data.
+
+---
+
 ## Key Flags
 
 | Flag | Default | Description |
 |---|---|---|
 | `--mode` | `warp6` | `warp6` (6-stream ΔM12), `balanced8` (8-stream ΔM16), `gold10` (10-stream exact) |
 | `--stokes` | `1` | `1` = scalar RT, `3` = polarized `[I, Q, U]` vector RT (de Haan / Hovenier Wigner-$d$) |
-| `--l2` | *(none)* | Omit for pure-L1B standalone mode (native O2-A continuum + band-depth cloud & sunglint screening) |
+| `--l2` | *(none)* | Omit for pure-L1B standalone mode (native O2-A continuum + band-depth cloud and sunglint screening) |
 | `--cloud` | *(none)* | Optional S5P `L2__CLOUD` NetCDF for external cloud fraction screening in pure-L1B mode |
 | `--met` | *(AFGL)* | Optional synoptic `.metbin` from `fetch_met.py`; defaults to built-in AFGL seasonal `(lat, doy)` climatology (`--use-met 0` for static US76) |
 | `--nc-out` | *(none)* | Write CF-1.8 NetCDF4 L2 file with 1-σ OE precisions, AKs, DFS, 4×4 covariance, `qa_value`, and quality flags |
-| `--fit-ssa` / `--fit-dz` | `0` / `0` | Jointly retrieve per-pixel aerosol single-scattering albedo (`SSA`) and plume geometric thickness (`Δz`) |
-| `--bilayer` | `0` | `1` = deterministic Bi-Layer Aerosol-Above-Cloud retrieval on cloudy pixels discarded by KNMI (`z_aer, AOD, z_cld, COD`) |
+| `--fit-ssa` / `--fit-dz` | `0` / `0` | Jointly retrieve per-pixel aerosol single-scattering albedo (`SSA`) and geometric thickness (`Δz`) |
+| `--bilayer` | `0` | `1` = bi-layer aerosol-above-cloud retrieval on cloudy pixels (`z_aer, AOD, z_cld, COD`); requires UV `AAI` gating for AAC interpretation |
 | `--l1b-b5` | *(none)* | Path to same-orbit `S5P_OFFL_L1B_RA_BD5_*.nc` for coupled O2-A (760 nm) + O2-B (687 nm) retrieval |
-| `--use-row-isrf` | `1` | `1` = exact 448-row ESA CKD ISRF on native optical-smile detector wavelengths (`cache/band6_isrf_448.bin`, `cache/band5_isrf_448.bin`) |
-| `--tile` | `256` | Pixels per GPU tile (use `64` for `--stokes 3`, `128` for `--bilayer 1`; flat VRAM regardless of orbit size) |
+| `--use-row-isrf` | `1` | `1` = 448-row ESA CKD ISRF on native optical-smile detector wavelengths (`cache/band6_isrf_448.bin`, `cache/band5_isrf_448.bin`) |
+| `--tile` | `256` | Pixels per GPU tile (`64` for `--stokes 3`, `128` for `--bilayer 1`) |
 | `--max-pixels` | `0` | `0` = full orbit; set e.g. `2000` for a quick test |
