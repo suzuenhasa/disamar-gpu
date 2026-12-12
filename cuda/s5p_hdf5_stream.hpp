@@ -12,6 +12,7 @@
 // ============================================================================
 #ifdef HAVE_HDF5
 #include <hdf5.h>
+#include <zlib.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -372,6 +373,92 @@ struct TileRing {
     PinnedOrbitTile slots[2];
 };
 
+// Helper: inspect HDF5 chunking + filter pipeline for safe multi-threaded H5Dread_chunk + zlib!
+struct FastChunkSpec {
+    bool ok = false;
+    int n_filters = 0;
+    H5Z_filter_t filters[4] = {};
+    size_t elem_size = 0;
+    size_t raw_uncomp_bytes = 0;
+};
+
+inline FastChunkSpec inspect_fast_chunk(hid_t dset, int n_gpx, int n_spec, size_t expected_elem_size, H5T_class_t expected_cls) {
+    FastChunkSpec s;
+    hid_t dcpl = H5Dget_create_plist(dset);
+    hid_t dt   = H5Dget_type(dset);
+    if (dcpl < 0 || dt < 0) { if (dcpl >= 0) H5Pclose(dcpl); if (dt >= 0) H5Tclose(dt); return s; }
+    bool layout_ok = (H5Pget_layout(dcpl) == H5D_CHUNKED);
+    hsize_t cdims[4] = {0, 0, 0, 0};
+    int nd = layout_ok ? H5Pget_chunk(dcpl, 4, cdims) : -1;
+    bool chunk_ok = (nd == 4 && cdims[0] == 1 && cdims[1] == 1 && (int)cdims[2] == n_gpx && (int)cdims[3] == n_spec);
+    bool type_ok  = (H5Tget_class(dt) == expected_cls && H5Tget_size(dt) == expected_elem_size && H5Tget_order(dt) == H5T_ORDER_LE);
+    if (chunk_ok && type_ok) {
+        int nf = H5Pget_nfilters(dcpl);
+        bool filt_ok = (nf >= 0 && nf <= 4);
+        for (int f = 0; f < nf && filt_ok; ++f) {
+            unsigned int flags = 0;
+            size_t cd_nelem = 0;
+            H5Z_filter_t fid = H5Pget_filter2(dcpl, (unsigned)f, &flags, &cd_nelem, nullptr, 0, nullptr, nullptr);
+            if (fid != H5Z_FILTER_DEFLATE && fid != H5Z_FILTER_FLETCHER32 && fid != H5Z_FILTER_SHUFFLE) {
+                filt_ok = false;
+            }
+            s.filters[f] = fid;
+        }
+        if (filt_ok) {
+            s.ok = true;
+            s.n_filters = nf;
+            s.elem_size = expected_elem_size;
+            s.raw_uncomp_bytes = (size_t)n_gpx * (size_t)n_spec * expected_elem_size;
+        }
+    }
+    H5Tclose(dt);
+    H5Pclose(dcpl);
+    return s;
+}
+
+inline bool decompress_chunk_pipeline(
+    const FastChunkSpec& spec, uint32_t filter_mask,
+    const uint8_t* src, size_t src_len,
+    uint8_t* dst, std::vector<uint8_t>& scratch)
+{
+    const uint8_t* cur = src;
+    size_t cur_len = src_len;
+    // Apply filters in reverse order (HDF5 storage pipeline inverse)
+    for (int f = spec.n_filters - 1; f >= 0; --f) {
+        if (filter_mask & (1u << f)) continue; // filter skipped on this chunk
+        H5Z_filter_t fid = spec.filters[f];
+        if (fid == H5Z_FILTER_FLETCHER32) {
+            if (cur_len < 4) return false;
+            cur_len -= 4; // strip trailing 4-byte checksum
+        } else if (fid == H5Z_FILTER_DEFLATE) {
+            uLongf dlen = (uLongf)spec.raw_uncomp_bytes;
+            uint8_t* out_ptr = (f == 0) ? dst : scratch.data();
+            if (f > 0 && scratch.size() < spec.raw_uncomp_bytes) scratch.resize(spec.raw_uncomp_bytes);
+            out_ptr = (f == 0) ? dst : scratch.data();
+            int rc = uncompress(out_ptr, &dlen, cur, (uLong)cur_len);
+            if (rc != Z_OK || dlen != (uLongf)spec.raw_uncomp_bytes) return false;
+            cur = out_ptr;
+            cur_len = (size_t)dlen;
+        } else if (fid == H5Z_FILTER_SHUFFLE) {
+            size_t es = spec.elem_size;
+            if (es > 1) {
+                size_t n_el = cur_len / es;
+                uint8_t* out_ptr = (f == 0) ? dst : (cur == scratch.data() ? dst : scratch.data());
+                if (out_ptr == scratch.data() && scratch.size() < cur_len) scratch.resize(cur_len);
+                for (size_t i = 0; i < n_el; ++i) {
+                    for (size_t b = 0; b < es; ++b) {
+                        out_ptr[i * es + b] = cur[b * n_el + i];
+                    }
+                }
+                cur = out_ptr;
+            }
+        }
+    }
+    if (cur_len != spec.raw_uncomp_bytes) return false;
+    if (cur != dst) memcpy(dst, cur, cur_len);
+    return true;
+}
+
 inline void producer_stream_l1b(
     const std::string& l1b_path, const OrbitIndex& idx, float solar_758_ref, int P_TILE, TileRing* ring)
 {
@@ -394,7 +481,41 @@ inline void producer_stream_l1b(
     hid_t sp_ndb = H5Dget_space(d_ndb);
     hid_t sp_ql  = H5Dget_space(d_ql);
 
-    const int ng = idx.n_gpx, ncw = idx.n_ch_win, ch0 = idx.ch0;
+    hsize_t rdims[4] = {0, 0, 0, 0};
+    H5Sget_simple_extent_dims(sp_rad, rdims, nullptr);
+    const int ng = idx.n_gpx, ns_spec = (int)rdims[3], ncw = idx.n_ch_win, ch0 = idx.ch0;
+    FastChunkSpec spc_rad = inspect_fast_chunk(d_rad, ng, ns_spec, 4, H5T_FLOAT);
+    FastChunkSpec spc_ndb = inspect_fast_chunk(d_ndb, ng, ns_spec, 1, H5T_INTEGER);
+    FastChunkSpec spc_ql  = inspect_fast_chunk(d_ql,  ng, ns_spec, 1, H5T_INTEGER);
+    bool use_fast_chunk = spc_rad.ok && spc_ndb.ok && spc_ql.ok && (getenv("DISABLE_FAST_CHUNK") == nullptr);
+
+    // Pre-collect sorted unique scanlines needed so we can prefetch + decompress batches of 32 chunks across CPU threads!
+    std::vector<int> uniq_scans;
+    uniq_scans.reserve(idx.n_scan);
+    for (const auto& pm : idx.pixels) {
+        if (uniq_scans.empty() || uniq_scans.back() != pm.scanline) uniq_scans.push_back(pm.scanline);
+    }
+
+    constexpr int BATCH_SC = 32;
+    const int n_zthreads = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+    std::vector<float>   batch_rad((size_t)BATCH_SC * ng * ncw);
+    std::vector<float>   batch_ndb((size_t)BATCH_SC * ng * ncw);
+    std::vector<uint8_t> batch_ql ((size_t)BATCH_SC * ng * ncw);
+    int batch_sc_ids[BATCH_SC];
+    for (int i = 0; i < BATCH_SC; ++i) batch_sc_ids[i] = -1;
+    int batch_n = 0;
+    size_t uniq_cursor = 0;
+
+    // Raw compressed chunk staging buffers for 1 batch of BATCH_SC scanlines
+    struct RawChunkJob {
+        int sc = -1;
+        uint32_t fm_rad = 0, fm_ndb = 0, fm_ql = 0;
+        std::vector<uint8_t> z_rad, z_ndb, z_ql;
+        bool ok = false;
+    };
+    std::vector<RawChunkJob> jobs(BATCH_SC);
+
+    // Fallback single-scanline buffers
     std::vector<float>   blk_rad((size_t)ng * ncw);
     std::vector<float>   blk_ndb((size_t)ng * ncw);
     std::vector<uint8_t> blk_ql ((size_t)ng * ncw);
@@ -402,23 +523,132 @@ inline void producer_stream_l1b(
     hid_t msp_1 = H5Screate_simple(1, mdim, nullptr);
     int loaded_sc = -1;
 
-    auto ensure_scan = [&](int sc) {
-        if (sc == loaded_sc) return;
+    const float*   cur_rad = blk_rad.data();
+    const float*   cur_ndb = blk_ndb.data();
+    const uint8_t* cur_ql  = blk_ql.data();
+
+    auto read_single_fallback = [&](int sc, float* dst_r, float* dst_n, uint8_t* dst_q) {
         hsize_t start[4] = {0, (hsize_t)sc, 0, (hsize_t)ch0};
         hsize_t count[4] = {1, 1, (hsize_t)ng, (hsize_t)ncw};
-
         H5Sselect_hyperslab(sp_rad, H5S_SELECT_SET, start, nullptr, count, nullptr);
-        H5Dread(d_rad, H5T_NATIVE_FLOAT, msp_1, sp_rad, H5P_DEFAULT, blk_rad.data());
-
+        H5Dread(d_rad, H5T_NATIVE_FLOAT, msp_1, sp_rad, H5P_DEFAULT, dst_r);
         H5Sselect_hyperslab(sp_ndb, H5S_SELECT_SET, start, nullptr, count, nullptr);
-        H5Dread(d_ndb, H5T_NATIVE_FLOAT, msp_1, sp_ndb, H5P_DEFAULT, blk_ndb.data());
+        H5Dread(d_ndb, H5T_NATIVE_FLOAT, msp_1, sp_ndb, H5P_DEFAULT, dst_n);
         if (has_ndb_sf || has_ndb_ao) {
             size_t tot = (size_t)ng * ncw;
-            for (size_t i = 0; i < tot; ++i) blk_ndb[i] = (float)(blk_ndb[i] * ndb_sf + ndb_ao);
+            for (size_t i = 0; i < tot; ++i) dst_n[i] = (float)(dst_n[i] * ndb_sf + ndb_ao);
         }
-
         H5Sselect_hyperslab(sp_ql, H5S_SELECT_SET, start, nullptr, count, nullptr);
-        H5Dread(d_ql, H5T_NATIVE_UINT8, msp_1, sp_ql, H5P_DEFAULT, blk_ql.data());
+        H5Dread(d_ql, H5T_NATIVE_UINT8, msp_1, sp_ql, H5P_DEFAULT, dst_q);
+    };
+
+    auto load_fast_batch = [&](int target_sc) {
+        while (uniq_cursor < uniq_scans.size() && uniq_scans[uniq_cursor] < target_sc) ++uniq_cursor;
+        int cnt = 0;
+        while (cnt < BATCH_SC && uniq_cursor + (size_t)cnt < uniq_scans.size()) {
+            int sc = uniq_scans[uniq_cursor + (size_t)cnt];
+            batch_sc_ids[cnt] = sc;
+            RawChunkJob& jb = jobs[cnt];
+            jb.sc = sc;
+            jb.ok = false;
+            hsize_t off[4] = {0, (hsize_t)sc, 0, 0};
+            hsize_t sz_r = 0, sz_n = 0, sz_q = 0;
+            if (H5Dget_chunk_storage_size(d_rad, off, &sz_r) >= 0 && sz_r > 0 &&
+                H5Dget_chunk_storage_size(d_ndb, off, &sz_n) >= 0 && sz_n > 0 &&
+                H5Dget_chunk_storage_size(d_ql,  off, &sz_q) >= 0 && sz_q > 0)
+            {
+                jb.z_rad.resize((size_t)sz_r);
+                jb.z_ndb.resize((size_t)sz_n);
+                jb.z_ql.resize ((size_t)sz_q);
+                if (H5Dread_chunk(d_rad, H5P_DEFAULT, off, &jb.fm_rad, jb.z_rad.data()) >= 0 &&
+                    H5Dread_chunk(d_ndb, H5P_DEFAULT, off, &jb.fm_ndb, jb.z_ndb.data()) >= 0 &&
+                    H5Dread_chunk(d_ql,  H5P_DEFAULT, off, &jb.fm_ql,  jb.z_ql.data())  >= 0)
+                {
+                    jb.ok = true;
+                }
+            }
+            ++cnt;
+        }
+        batch_n = cnt;
+        uniq_cursor += (size_t)cnt;
+
+        // Parallel zlib decompression + window slicing across CPU threads!
+        int nt = std::min(n_zthreads, cnt);
+        std::vector<std::thread> workers;
+        workers.reserve(nt);
+        for (int t = 0; t < nt; ++t) {
+            workers.emplace_back([&, t, nt, cnt]() {
+                std::vector<uint8_t> raw_r(spc_rad.raw_uncomp_bytes);
+                std::vector<uint8_t> raw_n(spc_ndb.raw_uncomp_bytes);
+                std::vector<uint8_t> raw_q(spc_ql.raw_uncomp_bytes);
+                std::vector<uint8_t> scratch;
+                for (int k = t; k < cnt; k += nt) {
+                    RawChunkJob& jb = jobs[k];
+                    if (!jb.ok) continue;
+                    bool ok_r = decompress_chunk_pipeline(spc_rad, jb.fm_rad, jb.z_rad.data(), jb.z_rad.size(), raw_r.data(), scratch);
+                    bool ok_n = decompress_chunk_pipeline(spc_ndb, jb.fm_ndb, jb.z_ndb.data(), jb.z_ndb.size(), raw_n.data(), scratch);
+                    bool ok_q = decompress_chunk_pipeline(spc_ql,  jb.fm_ql,  jb.z_ql.data(),  jb.z_ql.size(),  raw_q.data(), scratch);
+                    if (!ok_r || !ok_n || !ok_q) { jb.ok = false; continue; }
+
+                    const float*   src_r = reinterpret_cast<const float*>(raw_r.data());
+                    const int8_t*  src_n = reinterpret_cast<const int8_t*>(raw_n.data());
+                    const uint8_t* src_q = raw_q.data();
+                    float*   dst_r = batch_rad.data() + (size_t)k * ng * ncw;
+                    float*   dst_n = batch_ndb.data() + (size_t)k * ng * ncw;
+                    uint8_t* dst_q = batch_ql.data()  + (size_t)k * ng * ncw;
+                    for (int g = 0; g < ng; ++g) {
+                        size_t sbase = (size_t)g * ns_spec + ch0;
+                        size_t dbase = (size_t)g * ncw;
+                        memcpy(dst_r + dbase, src_r + sbase, (size_t)ncw * sizeof(float));
+                        memcpy(dst_q + dbase, src_q + sbase, (size_t)ncw * sizeof(uint8_t));
+                        if (has_ndb_sf || has_ndb_ao) {
+                            for (int c = 0; c < ncw; ++c)
+                                dst_n[dbase + c] = (float)((double)src_n[sbase + c] * ndb_sf + ndb_ao);
+                        } else {
+                            for (int c = 0; c < ncw; ++c)
+                                dst_n[dbase + c] = (float)src_n[sbase + c];
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+
+        // Fallback on any unallocated/partial chunk (rare fill scanlines)
+        for (int k = 0; k < cnt; ++k) {
+            if (!jobs[k].ok) {
+                read_single_fallback(jobs[k].sc,
+                    batch_rad.data() + (size_t)k * ng * ncw,
+                    batch_ndb.data() + (size_t)k * ng * ncw,
+                    batch_ql.data()  + (size_t)k * ng * ncw);
+            }
+        }
+    };
+
+    int batch_pos = 0;
+    auto ensure_scan = [&](int sc) {
+        if (sc == loaded_sc) return;
+        if (use_fast_chunk) {
+            // Check if sc is in current batch
+            while (batch_pos < batch_n && batch_sc_ids[batch_pos] < sc) ++batch_pos;
+            if (batch_pos >= batch_n || batch_sc_ids[batch_pos] != sc) {
+                load_fast_batch(sc);
+                batch_pos = 0;
+                while (batch_pos < batch_n && batch_sc_ids[batch_pos] < sc) ++batch_pos;
+            }
+            if (batch_pos < batch_n && batch_sc_ids[batch_pos] == sc) {
+                size_t boff = (size_t)batch_pos * ng * ncw;
+                cur_rad = batch_rad.data() + boff;
+                cur_ndb = batch_ndb.data() + boff;
+                cur_ql  = batch_ql.data()  + boff;
+                loaded_sc = sc;
+                return;
+            }
+        }
+        read_single_fallback(sc, blk_rad.data(), blk_ndb.data(), blk_ql.data());
+        cur_rad = blk_rad.data();
+        cur_ndb = blk_ndb.data();
+        cur_ql  = blk_ql.data();
         loaded_sc = sc;
     };
 
@@ -438,8 +668,8 @@ inline void producer_stream_l1b(
             const OrbitPixelMeta& pm = idx.pixels[idx_pos++];
             ensure_scan(pm.scanline);
             size_t src_off = (size_t)pm.gpx * ncw;
-            const float* r_row  = blk_rad.data() + src_off;
-            const uint8_t* q_row = blk_ql.data() + src_off;
+            const float* r_row   = cur_rad + src_off;
+            const uint8_t* q_row = cur_ql  + src_off;
             float alb_use = pm.alb;
 
             if (idx.pure_l1b) {
@@ -489,9 +719,9 @@ inline void producer_stream_l1b(
             sl.glint_risk[filled] = pm.glint_risk;
             memcpy(sl.T_met + (size_t)filled * N_MET_P, pm.T_met, N_MET_P * sizeof(float));
             size_t dst_off = (size_t)filled * ncw;
-            memcpy(sl.raw_rad + dst_off, blk_rad.data() + src_off, (size_t)ncw * sizeof(float));
-            memcpy(sl.raw_ndb + dst_off, blk_ndb.data() + src_off, (size_t)ncw * sizeof(float));
-            memcpy(sl.raw_ql  + dst_off, blk_ql.data()  + src_off, (size_t)ncw * sizeof(uint8_t));
+            memcpy(sl.raw_rad + dst_off, cur_rad + src_off, (size_t)ncw * sizeof(float));
+            memcpy(sl.raw_ndb + dst_off, cur_ndb + src_off, (size_t)ncw * sizeof(float));
+            memcpy(sl.raw_ql  + dst_off, cur_ql  + src_off, (size_t)ncw * sizeof(uint8_t));
             ++filled;
         }
         if (filled == 0) {
