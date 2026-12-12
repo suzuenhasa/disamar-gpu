@@ -551,6 +551,8 @@ __global__ void k_precompute_rayleigh_composites_vec3(
     }
 }
 
+static constexpr int MAX_AER_L_V3 = 3;
+
 // Doubling for the 1..3 active aerosol layers (plus locked-nd finite-diff derivatives for Jacobian!)
 template<int NG, int M_MODES, int N_ANC, bool DO_DELTAM>
 __global__ void k_doubling_low_aer_vec3(
@@ -565,7 +567,7 @@ __global__ void k_doubling_low_aer_vec3(
 {
     constexpr int N = NG + 2, DMAX = 3 * N, D2MAX = DMAX * DMAX;
     int idx_b = blockIdx.x;
-    int a_off = idx_b % MAX_AER_L, rem = idx_b / MAX_AER_L;
+    int a_off = idx_b % MAX_AER_L_V3, rem = idx_b / MAX_AER_L_V3;
     int m = rem % 3, aa = rem / 3, ai = aa / N_ANC, anc = aa % N_ANC;
     if (ai >= n_act) return;
     int p = act_list[ai];
@@ -579,8 +581,9 @@ __global__ void k_doubling_low_aer_vec3(
     int wl = anc_wl[p * N_ANC + anc], tid = threadIdx.x;
     size_t goi = ((size_t)p * N_LAY + l) * N_hr + wl;
     float tg = tau_gas_all[goi], tr = tau_ray_all[goi], ta = expf(state_x[p * NX + 1]) * w_aer_arr[p * N_LAY + l];
+    float aer_ssa = state_x[p * NX + 6];
     float ts, ss, af;
-    layer_dm_from_taer<M_MODES, DO_DELTAM>(tg, tr, ta, ts, ss, af);
+    layer_dm_from_taer<M_MODES, DO_DELTAM>(tg, tr, ta, aer_ssa, ts, ss, af);
 
     __shared__ float R[D2MAX], T[D2MAX], E[DMAX], Rp[D2MAX], Tp[D2MAX];
     __shared__ float W1[D2MAX], W2[D2MAX], W3[D2MAX], W4[D2MAX], W5[D2MAX];
@@ -600,7 +603,7 @@ __global__ void k_doubling_low_aer_vec3(
     if (!need_jac) return;
 
     float h = fmaxf(1e-4f, 2.5e-3f * ta), ts_p, ss_p, af_p;
-    layer_dm_from_taer<M_MODES, DO_DELTAM>(tg, tr, ta + h, ts_p, ss_p, af_p);
+    layer_dm_from_taer<M_MODES, DO_DELTAM>(tg, tr, ta + h, aer_ssa, ts_p, ss_p, af_p);
     build_layer_rt_vec3<NG, M_MODES, DO_DELTAM>(
         m, ts_p, ss_p, af_p, ray_beta2[wl], thresh_low, true,
         u_px, dmup + p*N*N, dmum + p*N*N, dmus + p*N*N, gsf_m,
@@ -627,7 +630,7 @@ __global__ void k_sos_low_vec3_adjoint(
     df64* __restrict__ r_modes_out, float* __restrict__ dr_dalb_out,
     df64* __restrict__ dr_dz_modes_out, df64* __restrict__ dr_da_modes_out)
 {
-    constexpr int N = NG + 2, DMAX = 3 * N, D2MAX = DMAX * DMAX, MAX_C = MAX_AER_L + 2;
+    constexpr int N = NG + 2, DMAX = 3 * N, D2MAX = DMAX * DMAX, MAX_C = MAX_AER_L_V3 + 2;
     int aam = blockIdx.x, m = aam % 3, aa = aam / 3, ai = aa / N_ANC, anc = aa % N_ANC, tid = threadIdx.x;
     if (ai >= n_act) return;
     int p = act_list[ai], pa = p * N_ANC + anc, pam = pa * 3 + m;
@@ -635,7 +638,7 @@ __global__ void k_sos_low_vec3_adjoint(
     int l1 = min(aer_bounds[p * 2 + 1], K_TROPO - 1);
     if (l1 < l0) l1 = l0;
     int na = l1 - l0 + 1;
-    if (na > MAX_AER_L) na = MAX_AER_L;
+    if (na > MAX_AER_L_V3) na = MAX_AER_L_V3;
     int n_c = na + 2;
 
     const int ns = (m == 0) ? 2 : 3, D = N * ns, D2 = D * D, NG_D = NG * ns;
@@ -644,7 +647,7 @@ __global__ void k_sos_low_vec3_adjoint(
 
     __shared__ float Bot_Rt[D2MAX], Bot_Rb[D2MAX], Bot_Tt[D2MAX], Bot_Tb[D2MAX];
     __shared__ float Top_Rt[D2MAX], Top_Rb[D2MAX], Top_Tt[D2MAX], Top_Tb[D2MAX];
-    __shared__ float Aer_R[MAX_AER_L][D2MAX], Aer_T[MAX_AER_L][D2MAX];
+    __shared__ float Aer_R[MAX_AER_L_V3][D2MAX], Aer_T[MAX_AER_L_V3][D2MAX];
     __shared__ float E_c[MAX_C][DMAX], att_s[MAX_C + 1][DMAX];
     __shared__ float I_up[MAX_C + 1][DMAX], I_dn[MAX_C + 1][DMAX];
     __shared__ float S_up[MAX_C + 1][DMAX], S_dn[MAX_C + 1][DMAX];
@@ -669,7 +672,7 @@ __global__ void k_sos_low_vec3_adjoint(
         Top_Tb[idx] = Topc_v[ot + 3 * D2MAX + idx] * wc;
     }
     for (int a = 0; a < na; ++a) {
-        size_t oa = (size_t)(aam * MAX_AER_L + a) * D2MAX;
+        size_t oa = (size_t)(aam * MAX_AER_L_V3 + a) * D2MAX;
         for (int idx = tid; idx < D2; idx += blockDim.x) {
             int c = idx % D;
             float wc = (c < NG_D) ? (2.0f * get_ug<NG>(c / ns) * get_wg<NG>(c / ns)) : 1.0f;
@@ -860,11 +863,12 @@ __global__ void k_sos_low_vec3_adjoint(
         }
 
         float aod = expf(state_x[p * NX + 1]);
-        float dts_dtaer = DO_DELTAM ? (1.0f - AER_SSA * c_hg_chi[M_MODES]) : 1.0f;
+        float aer_ssa = state_x[p * NX + 6];
+        float dts_dtaer = DO_DELTAM ? (1.0f - aer_ssa * c_hg_chi[M_MODES]) : 1.0f;
         df64 dr_dz(0, 0), dr_da(0, 0);
         for (int a = 0; a < na; ++a) {
             int l_phys = l0 + a, l_c = a + 1;
-            size_t oa = (size_t)(aam * MAX_AER_L + a) * D2MAX;
+            size_t oa = (size_t)(aam * MAX_AER_L_V3 + a) * D2MAX;
             const float* dR_p = dRaer_v + oa;
             const float* dT_p = dTaer_v + oa;
             df64 dR_dt(0, 0);

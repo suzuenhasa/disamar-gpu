@@ -43,6 +43,7 @@ struct PixelResultRecord {
     int32_t scanline, gpx;
     float lat, lon, z_surf_km, op_alh_km;
     float z_amsl_km, z_agl_km, aod, A0, A1, c_rrs, dl_nm;
+    float aer_ssa, aer_dz_km;
     float chi2_dof;
     int32_t n_iter;
     float sig_alh_km, sig_aod, sig_A0, sig_A1;
@@ -183,6 +184,7 @@ inline bool write_cf_netcdf4(
     std::vector<float> v_qa(N2, 0.0f), v_chi2(N2, NC_FILL_F32), v_iter(N2, NC_FILL_F32);
     std::vector<float> v_dfs(N2, NC_FILL_F32), v_akalh(N2, NC_FILL_F32), v_akaod(N2, NC_FILL_F32);
     std::vector<float> v_dl(N2, NC_FILL_F32), v_opalh(N2, NC_FILL_F32);
+    std::vector<float> v_ssa(N2, NC_FILL_F32), v_dz(N2, NC_FILL_F32);
     std::vector<uint32_t> v_pqf(N2, 0u);
 
     for (const auto& r : recs) {
@@ -206,6 +208,8 @@ inline bool write_cf_netcdf4(
         v_akalh[k]   = r.ak_alh;
         v_akaod[k]   = r.ak_aod;
         v_dl[k]      = r.dl_nm;
+        v_ssa[k]     = r.aer_ssa;
+        v_dz[k]      = r.aer_dz_km;
         if (std::isfinite(r.op_alh_km) && r.op_alh_km > 0.0f) v_opalh[k] = r.op_alh_km * 1000.0f;
         v_pqf[k]     = r.pqf;
     }
@@ -228,8 +232,10 @@ inline bool write_cf_netcdf4(
     write_3d_f32(g_det, "degrees_of_freedom",             n_scan, n_gpx, v_dfs,   d_time, d_scan, d_gpx, "1", "Degrees of freedom for signal tr(A)");
     write_3d_f32(g_det, "averaging_kernel_alh",           n_scan, n_gpx, v_akalh, d_time, d_scan, d_gpx, "1", "Diagonal averaging kernel sensitivity for ALH (A_00)");
     write_3d_f32(g_det, "averaging_kernel_aod",           n_scan, n_gpx, v_akaod, d_time, d_scan, d_gpx, "1", "Diagonal averaging kernel sensitivity for ln(AOD) (A_11)");
-    write_3d_f32(g_det, "wavelength_calibration_offset",  n_scan, n_gpx, v_dl,    d_time, d_scan, d_gpx, "nm", "Retrieved per-pixel spectral wavelength shift");
-    write_3d_f32(g_det, "reference_knmi_alh",             n_scan, n_gpx, v_opalh, d_time, d_scan, d_gpx, "m", "Co-located operational KNMI L2 ALH (when --l2 supplied)");
+    write_3d_f32(g_det, "wavelength_calibration_offset",     n_scan, n_gpx, v_dl,    d_time, d_scan, d_gpx, "nm", "Retrieved per-pixel spectral wavelength shift");
+    write_3d_f32(g_det, "aerosol_single_scattering_albedo",  n_scan, n_gpx, v_ssa,   d_time, d_scan, d_gpx, "1",  "Aerosol single-scattering albedo at 760 nm");
+    write_3d_f32(g_det, "aerosol_layer_thickness_km",        n_scan, n_gpx, v_dz,    d_time, d_scan, d_gpx, "km", "Aerosol geometric layer thickness");
+    write_3d_f32(g_det, "reference_knmi_alh",                n_scan, n_gpx, v_opalh, d_time, d_scan, d_gpx, "m",  "Co-located operational KNMI L2 ALH (when --l2 supplied)");
     write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt");
 
     // Compact 5D posterior covariance [1, n_scan, n_gpx, 4, 4] (chunked + zlib -> sparse NaNs compress tiny!)
