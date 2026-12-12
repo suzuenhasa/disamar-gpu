@@ -151,6 +151,54 @@ struct OrbitIndex {
     std::vector<OrbitPixelMeta> pixels;
 };
 
+struct Band5Index {
+    bool has_b5 = false;
+    int n_gpx = 0, n_ch_full = 0, ch0 = 0, ch1 = 0, n_ch_win = 0;
+    std::vector<float> wl_win; // [n_gpx * n_ch_win]
+};
+
+inline Band5Index index_band5_l1b(const std::string& l1b_b5_path, float wl_min, float wl_max) {
+    Band5Index b5;
+    if (l1b_b5_path.empty()) return b5;
+    hid_t f = H5Fopen(l1b_b5_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (f < 0) { fprintf(stderr, "[HDF5-B5] Failed to open Band-5 L1B: %s\n", l1b_b5_path.c_str()); exit(1); }
+    hid_t wds = H5Dopen2(f, "/BAND5_RADIANCE/STANDARD_MODE/INSTRUMENT/nominal_wavelength", H5P_DEFAULT);
+    if (wds < 0) { fprintf(stderr, "[HDF5-B5] Missing /BAND5_RADIANCE/.../nominal_wavelength\n"); H5Fclose(f); exit(1); }
+    hid_t wsp = H5Dget_space(wds);
+    hsize_t wdims[4] = {0};
+    int wnd = H5Sget_simple_extent_ndims(wsp);
+    H5Sget_simple_extent_dims(wsp, wdims, nullptr);
+    int wgpx = (wnd == 3) ? (int)wdims[1] : (int)wdims[0];
+    int wch  = (wnd == 3) ? (int)wdims[2] : (int)wdims[1];
+    std::vector<float> wl_full((size_t)wgpx * wch);
+    H5Dread(wds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, wl_full.data());
+    H5Sclose(wsp); H5Dclose(wds); H5Fclose(f);
+    int cmin = wch, cmax = -1;
+    for (int g = 0; g < wgpx; ++g) {
+        const float* row = wl_full.data() + (size_t)g * wch;
+        for (int c = 0; c < wch; ++c) {
+            float w = row[c];
+            if (w < 1e20f && w >= wl_min - 0.6f && w <= wl_max + 0.6f) {
+                if (c < cmin) cmin = c;
+                if (c > cmax) cmax = c;
+            }
+        }
+    }
+    if (cmin > cmax) { cmin = 0; cmax = wch - 1; }
+    b5.has_b5 = true; b5.n_gpx = wgpx; b5.n_ch_full = wch;
+    b5.ch0 = std::max(0, cmin - 1); b5.ch1 = std::min(wch, cmax + 2);
+    b5.n_ch_win = b5.ch1 - b5.ch0;
+    b5.wl_win.resize((size_t)wgpx * b5.n_ch_win);
+    for (int g = 0; g < wgpx; ++g) {
+        memcpy(b5.wl_win.data() + (size_t)g * b5.n_ch_win,
+               wl_full.data() + (size_t)g * wch + b5.ch0,
+               (size_t)b5.n_ch_win * sizeof(float));
+    }
+    printf("[S5P-HDF5-B5] Indexed Band-5 L1B: %d gpx, O2-B win [%d..%d) = %d ch from %s\n",
+           wgpx, b5.ch0, b5.ch1, b5.n_ch_win, l1b_b5_path.c_str());
+    return b5;
+}
+
 inline OrbitIndex index_s5p_orbit(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
     const met_prof::MetGrid& met_grid,
@@ -389,6 +437,8 @@ struct PinnedOrbitTile {
     uint8_t *glint_risk = nullptr;
     float *raw_rad = nullptr, *raw_ndb = nullptr;
     uint8_t *raw_ql = nullptr;
+    float *raw_rad_b5 = nullptr, *raw_ndb_b5 = nullptr;
+    uint8_t *raw_ql_b5 = nullptr;
 };
 
 struct TileRing {
@@ -485,11 +535,13 @@ inline bool decompress_chunk_pipeline(
 }
 
 inline void producer_stream_l1b(
-    const std::string& l1b_path, const OrbitIndex& idx, float solar_758_ref, int P_TILE, TileRing* ring)
+    const std::string& l1b_path, const OrbitIndex& idx, float solar_758_ref, int P_TILE, TileRing* ring,
+    const std::string& l1b_b5_path = "", const Band5Index* b5 = nullptr)
 {
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
     hid_t f1 = H5Fopen(l1b_path.c_str(), H5F_ACC_RDONLY, fapl);
+    hid_t f5 = (!l1b_b5_path.empty() && b5 && b5->has_b5) ? H5Fopen(l1b_b5_path.c_str(), H5F_ACC_RDONLY, fapl) : -1;
     H5Pclose(fapl);
     if (f1 < 0) { fprintf(stderr, "[HDF5-prod] Failed to reopen L1B: %s\n", l1b_path.c_str()); exit(1); }
     hid_t d_rad = H5Dopen2(f1, "/BAND6_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", H5P_DEFAULT);
@@ -498,6 +550,33 @@ inline void producer_stream_l1b(
     if (d_rad < 0 || d_ndb < 0 || d_ql < 0) {
         fprintf(stderr, "[HDF5-prod] Missing OBSERVATIONS radiance/radiance_noise/quality_level\n"); exit(1);
     }
+    hid_t d5_rad = -1, d5_ndb = -1, d5_ql = -1, sp5_rad = -1, sp5_ndb = -1, sp5_ql = -1, msp5 = -1;
+    std::vector<float> b5_rad, b5_ndb;
+    std::vector<uint8_t> b5_ql;
+    int loaded_sc5 = -1, ncw5 = (b5 && b5->has_b5) ? b5->n_ch_win : 0;
+    if (f5 >= 0 && b5 && b5->has_b5) {
+        d5_rad = H5Dopen2(f5, "/BAND5_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", H5P_DEFAULT);
+        d5_ndb = H5Dopen2(f5, "/BAND5_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance_noise", H5P_DEFAULT);
+        d5_ql  = H5Dopen2(f5, "/BAND5_RADIANCE/STANDARD_MODE/OBSERVATIONS/quality_level", H5P_DEFAULT);
+        sp5_rad = H5Dget_space(d5_rad); sp5_ndb = H5Dget_space(d5_ndb); sp5_ql = H5Dget_space(d5_ql);
+        hsize_t md5[2] = {(hsize_t)b5->n_gpx, (hsize_t)ncw5};
+        msp5 = H5Screate_simple(2, md5, nullptr);
+        b5_rad.resize((size_t)b5->n_gpx * ncw5);
+        b5_ndb.resize((size_t)b5->n_gpx * ncw5);
+        b5_ql.resize((size_t)b5->n_gpx * ncw5);
+    }
+    auto ensure_scan5 = [&](int sc) {
+        if (f5 < 0 || sc == loaded_sc5) return;
+        hsize_t st[4] = {0, (hsize_t)sc, 0, (hsize_t)b5->ch0};
+        hsize_t ct[4] = {1, 1, (hsize_t)b5->n_gpx, (hsize_t)ncw5};
+        H5Sselect_hyperslab(sp5_rad, H5S_SELECT_SET, st, nullptr, ct, nullptr);
+        H5Sselect_hyperslab(sp5_ndb, H5S_SELECT_SET, st, nullptr, ct, nullptr);
+        H5Sselect_hyperslab(sp5_ql,  H5S_SELECT_SET, st, nullptr, ct, nullptr);
+        H5Dread(d5_rad, H5T_NATIVE_FLOAT, msp5, sp5_rad, H5P_DEFAULT, b5_rad.data());
+        H5Dread(d5_ndb, H5T_NATIVE_FLOAT, msp5, sp5_ndb, H5P_DEFAULT, b5_ndb.data());
+        H5Dread(d5_ql,  H5T_NATIVE_UINT8, msp5, sp5_ql,  H5P_DEFAULT, b5_ql.data());
+        loaded_sc5 = sc;
+    };
     double ndb_sf = 1.0, ndb_ao = 0.0;
     bool has_ndb_sf = read_attr_double(d_ndb, "scale_factor", ndb_sf);
     bool has_ndb_ao = read_attr_double(d_ndb, "add_offset", ndb_ao);
@@ -765,6 +844,13 @@ inline void producer_stream_l1b(
             memcpy(sl.raw_rad + dst_off, cur_rad + src_off, (size_t)ncw * sizeof(float));
             memcpy(sl.raw_ndb + dst_off, cur_ndb + src_off, (size_t)ncw * sizeof(float));
             memcpy(sl.raw_ql  + dst_off, cur_ql  + src_off, (size_t)ncw * sizeof(uint8_t));
+            if (f5 >= 0 && sl.raw_rad_b5) {
+                ensure_scan5(pm.scanline);
+                size_t s5 = (size_t)pm.gpx * ncw5, d5 = (size_t)filled * ncw5;
+                memcpy(sl.raw_rad_b5 + d5, b5_rad.data() + s5, (size_t)ncw5 * sizeof(float));
+                memcpy(sl.raw_ndb_b5 + d5, b5_ndb.data() + s5, (size_t)ncw5 * sizeof(float));
+                memcpy(sl.raw_ql_b5  + d5, b5_ql.data()  + s5, (size_t)ncw5 * sizeof(uint8_t));
+            }
             ++filled;
         }
         if (filled == 0) {
@@ -798,6 +884,10 @@ inline void producer_stream_l1b(
                n_screened_cloud, n_screened_glint);
     }
 
+    if (f5 >= 0) {
+        H5Sclose(msp5); H5Sclose(sp5_rad); H5Sclose(sp5_ndb); H5Sclose(sp5_ql);
+        H5Dclose(d5_rad); H5Dclose(d5_ndb); H5Dclose(d5_ql); H5Fclose(f5);
+    }
     H5Sclose(msp_1);
     H5Sclose(sp_rad); H5Sclose(sp_ndb); H5Sclose(sp_ql);
     H5Dclose(d_rad); H5Dclose(d_ndb); H5Dclose(d_ql);
