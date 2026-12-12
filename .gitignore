@@ -9,3 +9,4 @@ __pycache__/
 *.nc
 *.h5
 cache/ne_110m_*.geojson
+data/validation/

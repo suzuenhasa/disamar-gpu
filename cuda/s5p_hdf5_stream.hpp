@@ -3,11 +3,12 @@
 // Native C++ libhdf5 Sentinel-5P TROPOMI Streaming Orbit Reader
 // (swath_v2/cuda/s5p_hdf5_stream.hpp)
 //
-// Reads real S5P L1B RA_BD6.nc + L2 AER_LH.nc directly via libhdf5 with
-// scanline-chunked hyperslab reads (16 scanlines per H5Dread), auto-handles
-// NetCDF4 scale_factor/add_offset attributes and earth_sun_distance AU, and
-// feeds compact raw Band-6 windows into a 2-slot double-buffered pinned host
-// ring buffer so HDF5 zlib decompression overlaps 100% with GPU OE retrieval.
+// Supports BOTH:
+//   1. Paired L1B + L2 validation mode (--l1b RA_BD6.nc --l2 AER_LH.nc)
+//   2. Pure-L1B standalone mode (--l1b RA_BD6.nc, ZERO AER_LH dependency!)
+//      with native O2-A continuum brightness / band-depth cloud screening,
+//      sunglint filtering, optional --cloud S5P_L2_CLOUD.nc ingestion, and
+//      per-pixel meteorology (--met .metbin or built-in AFGL seasonal lat-T).
 // ============================================================================
 #ifdef HAVE_HDF5
 #include <hdf5.h>
@@ -22,6 +23,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include "met_profiles.hpp"
 
 struct StaticBundleHeader {
     uint32_t magic, version, N_hr, N_nom, nc_p, nc_T, K_lut, n_ref;
@@ -38,7 +40,9 @@ struct OrbitOutHeader {
 
 struct OrbitPixelMeta {
     int32_t scanline, gpx;
-    float lat, lon, sza, vza, raa, surf_p_hpa, alb, aod, op_alh_km;
+    float lat, lon, sza, vza, raa, surf_p_hpa, z_surf_km, alb, aod, op_alh_km;
+    uint8_t glint_risk;
+    float T_met[N_MET_P];
 };
 
 namespace s5p_h5 {
@@ -67,7 +71,6 @@ inline bool read_2d_float_scaled(hid_t file, const char* path, int& n_scan, int&
     bool has_ao = read_attr_double(ds, "add_offset", ao);
 
     if (nd == 3) {
-        // [1, n_scan, n_gpx]
         n_scan = (int)dims[1];
         n_gpx  = (int)dims[2];
         size_t tot = (size_t)n_scan * n_gpx;
@@ -79,7 +82,6 @@ inline bool read_2d_float_scaled(hid_t file, const char* path, int& n_scan, int&
         H5Dread(ds, H5T_NATIVE_FLOAT, msp, sp, H5P_DEFAULT, out.data());
         H5Sclose(msp);
     } else if (nd == 4) {
-        // [1, n_scan, n_gpx, n_wl] -> slice ch4_idx (e.g. 0 = 758 nm)
         n_scan = (int)dims[1];
         n_gpx  = (int)dims[2];
         size_t tot = (size_t)n_scan * n_gpx;
@@ -124,81 +126,40 @@ inline bool read_scalar_or_first_float(hid_t file, const char* path, float& out)
     return true;
 }
 
+inline float compute_glint_angle_deg(float sza_deg, float vza_deg, float raa_deg) {
+    constexpr float D2R = 0.017453292519943295f;
+    float cs = cosf(sza_deg * D2R), ss = sinf(sza_deg * D2R);
+    float cv = cosf(vza_deg * D2R), sv = sinf(vza_deg * D2R);
+    // Specular reflection occurs when vza == sza and raa == 180 deg (forward azimuth)
+    float cg = cs * cv - ss * sv * cosf(raa_deg * D2R);
+    cg = std::max(-1.0f, std::min(1.0f, cg));
+    return acosf(cg) / D2R;
+}
+
 struct OrbitIndex {
     int n_scan = 0, n_gpx = 0, n_ch_full = 0;
     int ch0 = 0, ch1 = 0, n_ch_win = 0;
+    int doy = 154;
+    bool pure_l1b = false;
     float esd_au = 1.0f, dau2 = 1.0f;
-    std::vector<float> wl_win;         // [n_gpx * n_ch_win]
+    float cloud_refl_max = 0.44f;   // Native O2-A continuum reflectance cloud screen in pure-L1B mode
+    float cloud_depth_max = 0.62f;  // Native O2-A core/continuum ratio screen for high clouds
+    std::vector<float> wl_win;      // [n_gpx * n_ch_win]
     std::vector<OrbitPixelMeta> pixels;
 };
 
 inline OrbitIndex index_s5p_orbit(
-    const std::string& l1b_path, const std::string& l2_path,
-    float wl_nom_min, float wl_nom_max, float qa_min, int max_pixels)
+    const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
+    const met_prof::MetGrid& met_grid,
+    float wl_nom_min, float wl_nom_max, float qa_min, int max_pixels,
+    float cloud_refl_max = 0.44f)
 {
     OrbitIndex idx;
-    hid_t f2 = H5Fopen(l2_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-    if (f2 < 0) { fprintf(stderr, "[HDF5] Failed to open L2: %s\n", l2_path.c_str()); exit(1); }
+    idx.pure_l1b = l2_path.empty();
+    idx.doy = met_prof::parse_doy_from_path(l1b_path);
+    idx.cloud_refl_max = cloud_refl_max;
 
-    int ns = 0, ng = 0;
-    std::vector<float> qa, lat, lon, alh_m, sza, vza, saa, vaa, sp_pa, alb, aod;
-    auto req = [&](const char* p, std::vector<float>& v, int ch4 = 0) {
-        if (!read_2d_float_scaled(f2, p, ns, ng, v, ch4)) {
-            fprintf(stderr, "[HDF5] Missing required L2 dataset: %s\n", p); exit(1);
-        }
-    };
-    req("/PRODUCT/qa_value", qa);
-    req("/PRODUCT/latitude", lat);
-    req("/PRODUCT/longitude", lon);
-    req("/PRODUCT/aerosol_mid_height", alh_m);
-    req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_zenith_angle", sza);
-    req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/viewing_zenith_angle", vza);
-    req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_azimuth_angle", saa);
-    req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/viewing_azimuth_angle", vaa);
-    req("/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_pressure", sp_pa);
-    if (!read_2d_float_scaled(f2, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/surface_albedo", ns, ng, alb, 0)) {
-        if (!read_2d_float_scaled(f2, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/surface_albedo_fitted", ns, ng, alb, 0)) {
-            req("/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_albedo", alb, 0);
-        }
-    }
-    req("/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/aerosol_optical_thickness", aod);
-    H5Fclose(f2);
-
-    // Handle raw uint8 qa_value (0..100) if NetCDF scale_factor attribute was absent
-    float qa_max = 0.0f;
-    for (float q : qa) if (q < 1e10f && q > qa_max) qa_max = q;
-    if (qa_max > 1.5f) {
-        for (float& q : qa) if (q < 1e10f) q *= 0.01f;
-    }
-
-    idx.n_scan = ns; idx.n_gpx = ng;
-    idx.pixels.reserve((size_t)ns * ng / 4);
-    for (int sc = 0; sc < ns; ++sc) {
-        for (int gx = 0; gx < ng; ++gx) {
-            size_t k = (size_t)sc * ng + gx;
-            float qv = qa[k], hm = alh_m[k], sz = sza[k], vz = vza[k], ao = aod[k], al = alb[k], sp = sp_pa[k];
-            if (qv < qa_min || !(hm > 0.0f && hm < 1e20f) || !(sz >= 0.0f && sz < 78.0f) || !(vz >= 0.0f && vz < 70.0f)) continue;
-            if (!(ao > 0.05f && ao < 10.0f) || !(al > 0.0f && al < 1.0f) || !(sp > 40000.0f && sp < 110000.0f)) continue;
-            float sp_hpa = (sp > 2000.0f) ? (sp * 0.01f) : sp; // Pa -> hPa (handles already-hPa too)
-            float raa = fabsf(saa[k] - vaa[k]);
-            raa = fmodf(raa, 360.0f);
-            if (raa > 180.0f) raa = 360.0f - raa;
-            idx.pixels.push_back({sc, gx, lat[k], lon[k], sz, vz, raa,
-                                  fminf(1050.0f, fmaxf(500.0f, sp_hpa)),
-                                  fminf(0.90f, fmaxf(0.005f, al)),
-                                  fminf(6.0f, fmaxf(0.05f, ao)),
-                                  hm * 1e-3f});
-        }
-    }
-    if (max_pixels > 0 && (int)idx.pixels.size() > max_pixels) {
-        std::vector<OrbitPixelMeta> sub;
-        sub.reserve(max_pixels);
-        double step = (double)idx.pixels.size() / (double)max_pixels;
-        for (int i = 0; i < max_pixels; ++i) sub.push_back(idx.pixels[(size_t)(i * step)]);
-        idx.pixels.swap(sub);
-    }
-
-    // Open L1B RA_BD6.nc to extract nominal_wavelength window & earth_sun_distance
+    // Open L1B RA_BD6.nc first (always required)
     hid_t f1 = H5Fopen(l1b_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
     if (f1 < 0) { fprintf(stderr, "[HDF5] Failed to open L1B: %s\n", l1b_path.c_str()); exit(1); }
 
@@ -221,9 +182,7 @@ inline OrbitIndex index_s5p_orbit(
     std::vector<float> wl_full((size_t)wgpx * wch);
     H5Dread(wds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, wl_full.data());
     H5Sclose(wsp); H5Dclose(wds);
-    H5Fclose(f1);
 
-    // Find tight channel slice [ch0, ch1) covering [wl_nom_min - 0.6, wl_nom_max + 0.6] across all gpx
     int cmin = wch, cmax = -1;
     for (int g = 0; g < wgpx; ++g) {
         const float* row = wl_full.data() + (size_t)g * wch;
@@ -245,6 +204,151 @@ inline OrbitIndex index_s5p_orbit(
                wl_full.data() + (size_t)g * wch + idx.ch0,
                (size_t)idx.n_ch_win * sizeof(float));
     }
+
+    int ns = 0, ng = 0;
+    if (!idx.pure_l1b) {
+        // ---- Mode A: Paired L1B + L2 AER_LH validation/retrieval ----
+        H5Fclose(f1);
+        hid_t f2 = H5Fopen(l2_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (f2 < 0) { fprintf(stderr, "[HDF5] Failed to open L2: %s\n", l2_path.c_str()); exit(1); }
+
+        std::vector<float> qa, lat, lon, alh_m, sza, vza, saa, vaa, sp_pa, zsurf_m, alb, aod;
+        auto req = [&](const char* p, std::vector<float>& v, int ch4 = 0) {
+            if (!read_2d_float_scaled(f2, p, ns, ng, v, ch4)) {
+                fprintf(stderr, "[HDF5] Missing required L2 dataset: %s\n", p); exit(1);
+            }
+        };
+        req("/PRODUCT/qa_value", qa);
+        req("/PRODUCT/latitude", lat);
+        req("/PRODUCT/longitude", lon);
+        req("/PRODUCT/aerosol_mid_height", alh_m);
+        req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_zenith_angle", sza);
+        req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/viewing_zenith_angle", vza);
+        req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/solar_azimuth_angle", saa);
+        req("/PRODUCT/SUPPORT_DATA/GEOLOCATIONS/viewing_azimuth_angle", vaa);
+        req("/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_pressure", sp_pa);
+        bool has_zsurf = read_2d_float_scaled(f2, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_altitude", ns, ng, zsurf_m);
+        if (!read_2d_float_scaled(f2, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/surface_albedo", ns, ng, alb, 0)) {
+            if (!read_2d_float_scaled(f2, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/surface_albedo_fitted", ns, ng, alb, 0)) {
+                req("/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_albedo", alb, 0);
+            }
+        }
+        req("/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/aerosol_optical_thickness", aod);
+        H5Fclose(f2);
+
+        float qa_max = 0.0f;
+        for (float q : qa) if (q < 1e10f && q > qa_max) qa_max = q;
+        if (qa_max > 1.5f) {
+            for (float& q : qa) if (q < 1e10f) q *= 0.01f;
+        }
+
+        idx.n_scan = ns; idx.n_gpx = ng;
+        idx.pixels.reserve((size_t)ns * ng / 4);
+        for (int sc = 0; sc < ns; ++sc) {
+            for (int gx = 0; gx < ng; ++gx) {
+                size_t k = (size_t)sc * ng + gx;
+                float qv = qa[k], hm = alh_m[k], sz = sza[k], vz = vza[k], ao = aod[k], al = alb[k], sp = sp_pa[k];
+                if (qv < qa_min || !(hm > 0.0f && hm < 1e20f) || !(sz >= 0.0f && sz < 78.0f) || !(vz >= 0.0f && vz < 70.0f)) continue;
+                if (!(ao > 0.05f && ao < 10.0f) || !(al > 0.0f && al < 1.0f) || !(sp > 40000.0f && sp < 110000.0f)) continue;
+                float sp_hpa = (sp > 2000.0f) ? (sp * 0.01f) : sp;
+                float raa = fmodf(fabsf(saa[k] - vaa[k]), 360.0f);
+                if (raa > 180.0f) raa = 360.0f - raa;
+                float z_km = (has_zsurf && fabsf(zsurf_m[k]) < 15000.0f) ? (zsurf_m[k] * 1e-3f) : -999.0f;
+                OrbitPixelMeta pm{};
+                pm.scanline   = sc;
+                pm.gpx        = gx;
+                pm.lat        = lat[k];
+                pm.lon        = lon[k];
+                pm.sza        = sz;
+                pm.vza        = vz;
+                pm.raa        = raa;
+                pm.surf_p_hpa = fminf(1050.0f, fmaxf(500.0f, sp_hpa));
+                pm.z_surf_km  = z_km;
+                pm.alb        = fminf(0.90f, fmaxf(0.005f, al));
+                pm.aod        = fminf(6.0f, fmaxf(0.05f, ao));
+                pm.op_alh_km  = hm * 1e-3f;
+                pm.glint_risk = (compute_glint_angle_deg(sz, vz, raa) < 18.0f) ? 1 : 0;
+                met_prof::sample_pixel_met(met_grid, pm.lat, pm.lon, idx.doy, pm.T_met);
+                idx.pixels.push_back(pm);
+            }
+        }
+    } else {
+        // ---- Mode B: PURE-L1B Standalone Mode (ZERO AER_LH dependency!) ----
+        std::vector<float> lat, lon, sza, vza, saa, vaa, cld_frac, cld_sp, cld_zsurf;
+        auto req1 = [&](const char* p, std::vector<float>& v) {
+            if (!read_2d_float_scaled(f1, p, ns, ng, v)) {
+                fprintf(stderr, "[HDF5-L1B] Missing required L1B dataset: %s\n", p); exit(1);
+            }
+        };
+        req1("/BAND6_RADIANCE/STANDARD_MODE/GEODATA/latitude", lat);
+        req1("/BAND6_RADIANCE/STANDARD_MODE/GEODATA/longitude", lon);
+        req1("/BAND6_RADIANCE/STANDARD_MODE/GEODATA/solar_zenith_angle", sza);
+        req1("/BAND6_RADIANCE/STANDARD_MODE/GEODATA/viewing_zenith_angle", vza);
+        req1("/BAND6_RADIANCE/STANDARD_MODE/GEODATA/solar_azimuth_angle", saa);
+        req1("/BAND6_RADIANCE/STANDARD_MODE/GEODATA/viewing_azimuth_angle", vaa);
+        H5Fclose(f1);
+
+        // Optional S5P L2 CLOUD file (--cloud) for independent FRESCO/ROCINN cloud fraction & DEM
+        bool has_cloud_file = false, has_cld_sp = false, has_cld_z = false;
+        if (!cloud_path.empty()) {
+            hid_t fc = H5Fopen(cloud_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            if (fc >= 0) {
+                int cns = 0, cng = 0;
+                if (read_2d_float_scaled(fc, "/PRODUCT/cloud_fraction", cns, cng, cld_frac) && cns == ns && cng == ng) {
+                    has_cloud_file = true;
+                }
+                has_cld_sp = read_2d_float_scaled(fc, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_pressure", cns, cng, cld_sp) && cns == ns && cng == ng;
+                has_cld_z  = read_2d_float_scaled(fc, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_altitude", cns, cng, cld_zsurf) && cns == ns && cng == ng;
+                H5Fclose(fc);
+                printf("[S5P-PURE-L1B] Loaded external L2 CLOUD screen: %s\n", cloud_path.c_str());
+            }
+        }
+
+        idx.n_scan = ns; idx.n_gpx = ng;
+        idx.pixels.reserve((size_t)ns * ng / 3);
+        for (int sc = 0; sc < ns; ++sc) {
+            for (int gx = 0; gx < ng; ++gx) {
+                size_t k = (size_t)sc * ng + gx;
+                float sz = sza[k], vz = vza[k];
+                if (!(sz >= 0.0f && sz < 75.0f) || !(vz >= 0.0f && vz < 68.0f)) continue;
+                if (!(lat[k] >= -90.0f && lat[k] <= 90.0f) || !(lon[k] >= -180.0f && lon[k] <= 180.0f)) continue;
+                if (has_cloud_file && !(cld_frac[k] >= 0.0f && cld_frac[k] < 0.15f)) continue;
+                float raa = fmodf(fabsf(saa[k] - vaa[k]), 360.0f);
+                if (raa > 180.0f) raa = 360.0f - raa;
+                OrbitPixelMeta pm{};
+                pm.scanline = sc;
+                pm.gpx      = gx;
+                pm.lat      = lat[k];
+                pm.lon      = lon[k];
+                pm.sza      = sz;
+                pm.vza      = vz;
+                pm.raa      = raa;
+                float met_sp = 1013.25f, met_el = 0.0f;
+                met_prof::sample_pixel_met(met_grid, pm.lat, pm.lon, idx.doy, pm.T_met, &met_sp, &met_el);
+                if (has_cld_sp && cld_sp[k] > 40000.0f && cld_sp[k] < 110000.0f) {
+                    pm.surf_p_hpa = (cld_sp[k] > 2000.0f) ? (cld_sp[k] * 0.01f) : cld_sp[k];
+                } else {
+                    pm.surf_p_hpa = fminf(1050.0f, fmaxf(500.0f, met_sp));
+                }
+                if (has_cld_z && fabsf(cld_zsurf[k]) < 15000.0f) pm.z_surf_km = cld_zsurf[k] * 1e-3f;
+                else if (met_grid.loaded) pm.z_surf_km = met_el;
+                else pm.z_surf_km = -999.0f;
+                pm.alb        = 0.12f; // Updated dynamically from Band-6 continuum R_758 in producer!
+                pm.aod        = 0.50f; // Neutral prior in pure-L1B mode
+                pm.op_alh_km  = NAN;   // No KNMI L2 reference
+                pm.glint_risk = (compute_glint_angle_deg(sz, vz, raa) < 18.0f) ? 1 : 0;
+                idx.pixels.push_back(pm);
+            }
+        }
+    }
+
+    if (max_pixels > 0 && (int)idx.pixels.size() > max_pixels) {
+        std::vector<OrbitPixelMeta> sub;
+        sub.reserve(max_pixels);
+        double step = (double)idx.pixels.size() / (double)max_pixels;
+        for (int i = 0; i < max_pixels; ++i) sub.push_back(idx.pixels[(size_t)(i * step)]);
+        idx.pixels.swap(sub);
+    }
     return idx;
 }
 
@@ -252,9 +356,11 @@ inline OrbitIndex index_s5p_orbit(
 struct PinnedOrbitTile {
     int count = 0;
     bool eof = false;
-    float *sza = nullptr, *vza = nullptr, *raa = nullptr, *surf_p = nullptr;
+    float *sza = nullptr, *vza = nullptr, *raa = nullptr, *surf_p = nullptr, *z_surf_in = nullptr;
     float *aod_p = nullptr, *alb_p = nullptr, *lat = nullptr, *lon = nullptr, *op_alh = nullptr;
+    float *T_met = nullptr; // [P_TILE * N_MET_P]
     int   *scanline = nullptr, *gpx = nullptr;
+    uint8_t *glint_risk = nullptr;
     float *raw_rad = nullptr, *raw_ndb = nullptr;
     uint8_t *raw_ql = nullptr;
 };
@@ -267,7 +373,7 @@ struct TileRing {
 };
 
 inline void producer_stream_l1b(
-    const std::string& l1b_path, const OrbitIndex& idx, int P_TILE, TileRing* ring)
+    const std::string& l1b_path, const OrbitIndex& idx, float solar_758_ref, int P_TILE, TileRing* ring)
 {
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
@@ -289,18 +395,15 @@ inline void producer_stream_l1b(
     hid_t sp_ql  = H5Dget_space(d_ql);
 
     const int ng = idx.n_gpx, ncw = idx.n_ch_win, ch0 = idx.ch0;
-    // ESA S5P RA_BD6.nc uses native (1, 1, 448, 497) single-scanline chunks:
-    // reading 1 scanline at a time skips empty/cloudy scanlines with zero wasted zlib work!
-    const int SCAN_BLK = 1;
-    std::vector<float>   blk_rad((size_t)SCAN_BLK * ng * ncw);
-    std::vector<float>   blk_ndb((size_t)SCAN_BLK * ng * ncw);
-    std::vector<uint8_t> blk_ql ((size_t)SCAN_BLK * ng * ncw);
+    std::vector<float>   blk_rad((size_t)ng * ncw);
+    std::vector<float>   blk_ndb((size_t)ng * ncw);
+    std::vector<uint8_t> blk_ql ((size_t)ng * ncw);
     hsize_t mdim[1] = {(hsize_t)((size_t)ng * ncw)};
     hid_t msp_1 = H5Screate_simple(1, mdim, nullptr);
-    int loaded_sc0 = -1, loaded_sc1 = -1;
+    int loaded_sc = -1;
 
     auto ensure_scan = [&](int sc) {
-        if (sc >= loaded_sc0 && sc < loaded_sc1) return;
+        if (sc == loaded_sc) return;
         hsize_t start[4] = {0, (hsize_t)sc, 0, (hsize_t)ch0};
         hsize_t count[4] = {1, 1, (hsize_t)ng, (hsize_t)ncw};
 
@@ -316,59 +419,111 @@ inline void producer_stream_l1b(
 
         H5Sselect_hyperslab(sp_ql, H5S_SELECT_SET, start, nullptr, count, nullptr);
         H5Dread(d_ql, H5T_NATIVE_UINT8, msp_1, sp_ql, H5P_DEFAULT, blk_ql.data());
-
-        loaded_sc0 = sc; loaded_sc1 = sc + 1;
+        loaded_sc = sc;
     };
 
-    const size_t P_total = idx.pixels.size();
     int w = 0;
-    for (size_t p0 = 0; p0 < P_total; p0 += (size_t)P_TILE) {
-        size_t p1 = std::min(P_total, p0 + (size_t)P_TILE);
-        int Pn = (int)(p1 - p0);
+    size_t idx_pos = 0;
+    const size_t P_cand = idx.pixels.size();
+    size_t n_screened_cloud = 0, n_screened_glint = 0;
+
+    while (idx_pos < P_cand) {
         {
             std::unique_lock<std::mutex> lk(ring->mtx);
             ring->cv_prod.wait(lk, [&] { return !ring->ready[w]; });
         }
         PinnedOrbitTile& sl = ring->slots[w];
-        sl.count = Pn;
-        sl.eof = false;
-        for (int i = 0; i < Pn; ++i) {
-            const OrbitPixelMeta& pm = idx.pixels[p0 + i];
+        int filled = 0;
+        while (filled < P_TILE && idx_pos < P_cand) {
+            const OrbitPixelMeta& pm = idx.pixels[idx_pos++];
             ensure_scan(pm.scanline);
-            sl.scanline[i] = pm.scanline;
-            sl.gpx[i]      = pm.gpx;
-            sl.lat[i]      = pm.lat;
-            sl.lon[i]      = pm.lon;
-            sl.sza[i]      = pm.sza;
-            sl.vza[i]      = pm.vza;
-            sl.raa[i]      = pm.raa;
-            sl.surf_p[i]   = pm.surf_p_hpa;
-            sl.alb_p[i]    = pm.alb;
-            sl.aod_p[i]    = pm.aod;
-            sl.op_alh[i]   = pm.op_alh_km;
-            size_t src_off = ((size_t)(pm.scanline - loaded_sc0) * ng + pm.gpx) * ncw;
-            size_t dst_off = (size_t)i * ncw;
+            size_t src_off = (size_t)pm.gpx * ncw;
+            const float* r_row  = blk_rad.data() + src_off;
+            const uint8_t* q_row = blk_ql.data() + src_off;
+            float alb_use = pm.alb;
+
+            if (idx.pure_l1b) {
+                // Native O2-A Band-6 cloud, sunglint & surface-albedo screening (ZERO L2 dependency!)
+                const float* w_row = idx.wl_win.data() + (size_t)pm.gpx * ncw;
+                float mu0 = fmaxf(0.05f, cosf(pm.sza * 0.01745329252f));
+                float rscale = 3.14159265359f * idx.dau2 / (mu0 * fmaxf(1e-30f, solar_758_ref));
+                float sum_cont = 0.0f, min_core = 1e9f;
+                int n_cont = 0, n_good = 0;
+                for (int c = 0; c < ncw; ++c) {
+                    if (q_row[c] < 50 || !(r_row[c] > 0.0f && r_row[c] < 1e30f)) continue;
+                    ++n_good;
+                    float wl = w_row[c];
+                    float refl = r_row[c] * rscale;
+                    if (wl >= 758.0f && wl <= 759.2f) { sum_cont += refl; ++n_cont; }
+                    if (wl >= 760.2f && wl <= 761.2f && refl < min_core) min_core = refl;
+                }
+                if (n_good < 40 || n_cont < 2) continue;
+                float R_cont = sum_cont / (float)n_cont;
+                float depth_ratio = min_core / fmaxf(1e-4f, R_cont);
+                // Screen thick bright clouds (high continuum or shallow O2-A band depth from high cloud tops)
+                if (R_cont > idx.cloud_refl_max || (R_cont > 0.28f && depth_ratio > idx.cloud_depth_max)) {
+                    ++n_screened_cloud; continue;
+                }
+                // Screen strong ocean sunglint
+                if (pm.glint_risk && R_cont > 0.22f && pm.z_surf_km < 0.05f) {
+                    ++n_screened_glint; continue;
+                }
+                // Screen ultra-dark/unusable radiances
+                if (R_cont < 0.015f) continue;
+                // Physics-based first-guess surface albedo from Band-6 continuum reflectance
+                alb_use = fminf(0.45f, fmaxf(0.015f, 0.85f * R_cont));
+            }
+
+            sl.scanline[filled]   = pm.scanline;
+            sl.gpx[filled]        = pm.gpx;
+            sl.lat[filled]        = pm.lat;
+            sl.lon[filled]        = pm.lon;
+            sl.sza[filled]        = pm.sza;
+            sl.vza[filled]        = pm.vza;
+            sl.raa[filled]        = pm.raa;
+            sl.surf_p[filled]     = pm.surf_p_hpa;
+            sl.z_surf_in[filled]  = pm.z_surf_km;
+            sl.alb_p[filled]      = alb_use;
+            sl.aod_p[filled]      = pm.aod;
+            sl.op_alh[filled]     = pm.op_alh_km;
+            sl.glint_risk[filled] = pm.glint_risk;
+            memcpy(sl.T_met + (size_t)filled * N_MET_P, pm.T_met, N_MET_P * sizeof(float));
+            size_t dst_off = (size_t)filled * ncw;
             memcpy(sl.raw_rad + dst_off, blk_rad.data() + src_off, (size_t)ncw * sizeof(float));
             memcpy(sl.raw_ndb + dst_off, blk_ndb.data() + src_off, (size_t)ncw * sizeof(float));
             memcpy(sl.raw_ql  + dst_off, blk_ql.data()  + src_off, (size_t)ncw * sizeof(uint8_t));
+            ++filled;
         }
+        if (filled == 0) {
+            // No more valid pixels after screening
+            sl.count = 0; sl.eof = true;
+            { std::lock_guard<std::mutex> lk(ring->mtx); ring->ready[w] = true; }
+            ring->cv_cons.notify_one();
+            break;
+        }
+        sl.count = filled;
+        sl.eof = false;
         {
             std::lock_guard<std::mutex> lk(ring->mtx);
             ring->ready[w] = true;
         }
         ring->cv_cons.notify_one();
         w ^= 1;
+        if (idx_pos >= P_cand) {
+            std::unique_lock<std::mutex> lk(ring->mtx);
+            ring->cv_prod.wait(lk, [&] { return !ring->ready[w]; });
+            ring->slots[w].count = 0;
+            ring->slots[w].eof = true;
+            ring->ready[w] = true;
+            ring->cv_cons.notify_one();
+            break;
+        }
     }
 
-    // Signal EOF slot
-    {
-        std::unique_lock<std::mutex> lk(ring->mtx);
-        ring->cv_prod.wait(lk, [&] { return !ring->ready[w]; });
-        ring->slots[w].count = 0;
-        ring->slots[w].eof = true;
-        ring->ready[w] = true;
+    if (idx.pure_l1b) {
+        printf("[S5P-PURE-L1B] Native O2-A screen rejected %zu cloudy + %zu sunglint pixels\n",
+               n_screened_cloud, n_screened_glint);
     }
-    ring->cv_cons.notify_one();
 
     H5Sclose(msp_1);
     H5Sclose(sp_rad); H5Sclose(sp_ndb); H5Sclose(sp_ql);

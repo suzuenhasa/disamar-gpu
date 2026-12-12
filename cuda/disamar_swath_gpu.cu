@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <chrono>
 #include "s5p_hdf5_stream.hpp"
+#include "netcdf4_writer.hpp"
 
 #define CUDA_CHECK(x) do { \
     cudaError_t e = (x); \
@@ -152,6 +153,10 @@ __constant__ float c_dzq[N_SUB];
 __constant__ float c_z_ref[64];
 __constant__ float c_lnp_ref[64];
 __constant__ float c_T_ref[64];
+__constant__ float c_lnp_met[11] = {
+    6.90775528f, 6.82979374f, 6.74523635f, 6.55108034f, 6.21460810f,
+    5.99146455f, 5.70378247f, 5.52146092f, 5.29831737f, 4.60517019f, 3.91202301f
+};
 
 __device__ __forceinline__ float interp_asc(float x, const float* xs, const float* ys, int n) {
     if (x <= xs[0]) return ys[0];
@@ -173,37 +178,94 @@ __device__ __forceinline__ float interp_neg_lnp(float neg_lnp, const float* lnp_
     return fmaf(t, z_ref[hi] - z_ref[lo], z_ref[lo]);
 }
 
+__device__ __forceinline__ float eval_met_T(
+    float lnp, float z_amsl, float z_50, float T_ref_50, int n_ref, const float* __restrict__ T_row)
+{
+    if (lnp >= c_lnp_met[0]) return T_row[0];
+    if (lnp >= c_lnp_met[10]) {
+        // c_lnp_met is monotonically decreasing from ln(1000) to ln(50)
+        int lo = 0;
+        #pragma unroll
+        for (int k = 0; k < 10; ++k) {
+            if (lnp <= c_lnp_met[k] && lnp >= c_lnp_met[k + 1]) { lo = k; break; }
+        }
+        float t = (c_lnp_met[lo] - lnp) / fmaxf(1e-6f, c_lnp_met[lo] - c_lnp_met[lo + 1]);
+        return fmaf(t, T_row[lo + 1] - T_row[lo], T_row[lo]);
+    }
+    // Smooth stratospheric blend above 50 hPa into US76 upper atmosphere
+    float T_us = interp_asc(z_amsl, c_z_ref, c_T_ref, n_ref);
+    float dz_above = fmaxf(0.0f, z_amsl - z_50);
+    return T_us + (T_row[10] - T_ref_50) * expf(-dz_above * 0.125f);
+}
+
+// Hydrostatic per-pixel atmosphere builder (1 thread per pixel, RK2 hydrostatic integration)
 __global__ void k_build_atmosphere(
-    int Pn, int n_ref, float P_min, float P_max, float T_min, float T_max, float c_rrs_prior,
-    const float* __restrict__ surf_p_hpa, const float* __restrict__ aod_p, const float* __restrict__ alb_p,
+    int Pn, int n_ref, float P_min, float P_max, float T_min, float T_max, float c_rrs_prior, bool use_per_px_met,
+    const float* __restrict__ surf_p_hpa, const float* __restrict__ z_surf_in,
+    const float* __restrict__ T_met, const float* __restrict__ aod_p, const float* __restrict__ alb_p,
     float* __restrict__ z_surf_out, float* __restrict__ sub_P, float* __restrict__ sub_T,
     float* __restrict__ sub_dz, float* __restrict__ sub_na, float* __restrict__ z_lev,
     float* __restrict__ x_init, float* __restrict__ x_prior)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Pn * N_SUB) return;
-    int p = idx / N_SUB, s = idx % N_SUB;
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= Pn) return;
+
     float sp = surf_p_hpa[p];
-    float z_surf = interp_neg_lnp(-logf(fmaxf(1.0f, sp)), c_lnp_ref, c_z_ref, n_ref);
-    float p_ref_s = expf(interp_asc(z_surf, c_z_ref, c_lnp_ref, n_ref));
-    float z_amsl = z_surf + c_zq[s];
-    float T = fminf(T_max, fmaxf(T_min, interp_asc(z_amsl, c_z_ref, c_T_ref, n_ref)));
-    float P = fminf(P_max, fmaxf(P_min, sp * expf(interp_asc(z_amsl, c_z_ref, c_lnp_ref, n_ref)) / fmaxf(1e-30f, p_ref_s)));
-    sub_P[idx]  = P;
-    sub_T[idx]  = T;
-    sub_dz[idx] = c_dzq[s];
-    sub_na[idx] = 7.24297156e18f * (P / T); // (P * 1000 dyn/cm^2) / (k_B_cgs * T)
-    if (s <= N_LAY) z_lev[p * (N_LAY + 1) + s] = c_z_edges[s];
-    if (s == 0) {
-        z_surf_out[p] = z_surf;
-        float aod_c = fminf(6.0f, fmaxf(0.05f, aod_p[p]));
-        float aod_i = fminf(5.0f, fmaxf(0.06f, aod_p[p]));
-        float alb_c = fminf(0.85f, fmaxf(0.005f, alb_p[p]));
-        x_prior[p*NX+0] = 2.0f; x_prior[p*NX+1] = logf(aod_c); x_prior[p*NX+2] = alb_c;
-        x_prior[p*NX+3] = 0.0f; x_prior[p*NX+4] = c_rrs_prior; x_prior[p*NX+5] = 0.0f;
-        x_init[p*NX+0]  = 2.5f; x_init[p*NX+1]  = logf(aod_i); x_init[p*NX+2]  = alb_c;
-        x_init[p*NX+3]  = 0.0f; x_init[p*NX+4]  = c_rrs_prior; x_init[p*NX+5]  = 0.0f;
+    float z_surf = (z_surf_in[p] > -900.0f)
+        ? z_surf_in[p]
+        : interp_neg_lnp(-logf(fmaxf(1.0f, sp)), c_lnp_ref, c_z_ref, n_ref);
+    z_surf_out[p] = z_surf;
+
+    for (int l = 0; l <= N_LAY; ++l) z_lev[p * (N_LAY + 1) + l] = c_z_edges[l];
+
+    if (!use_per_px_met) {
+        float p_ref_s = expf(interp_asc(z_surf, c_z_ref, c_lnp_ref, n_ref));
+        for (int s = 0; s < N_SUB; ++s) {
+            int idx = p * N_SUB + s;
+            float z_amsl = z_surf + c_zq[s];
+            float T = fminf(T_max, fmaxf(T_min, interp_asc(z_amsl, c_z_ref, c_T_ref, n_ref)));
+            float P = fminf(P_max, fmaxf(P_min, sp * expf(interp_asc(z_amsl, c_z_ref, c_lnp_ref, n_ref)) / fmaxf(1e-30f, p_ref_s)));
+            sub_P[idx] = P; sub_T[idx] = T; sub_dz[idx] = c_dzq[s];
+            sub_na[idx] = 7.24297156e18f * (P / T);
+        }
+    } else {
+        // Exact RK2 hydrostatic integration of d(ln P)/dz = -(g(z)/R_dry) / T(P) upward from (z_surf, sp)
+        const float* T_row = T_met + p * 11;
+        float z_50 = interp_neg_lnp(-c_lnp_met[10], c_lnp_ref, c_z_ref, n_ref);
+        float T_ref_50 = interp_asc(z_50, c_z_ref, c_T_ref, n_ref);
+        float z_prev = 0.0f;
+        float lnp_cur = logf(fmaxf(1.0f, sp));
+        constexpr float G0_OVER_RD = 34.163195f; // g0 / R_dry (K / km)
+
+        for (int s = 0; s < N_SUB; ++s) {
+            float z_agl = c_zq[s];
+            float dz = z_agl - z_prev;
+            float z_mid = z_surf + 0.5f * (z_prev + z_agl);
+            float g_fac = 1.0f / ((1.0f + z_mid / R_EARTH) * (1.0f + z_mid / R_EARTH));
+            float T0 = eval_met_T(lnp_cur, z_surf + z_prev, z_50, T_ref_50, n_ref, T_row);
+            float lnp_half = lnp_cur - 0.5f * (G0_OVER_RD * g_fac) * dz / fmaxf(150.0f, T0);
+            float T_mid = eval_met_T(lnp_half, z_mid, z_50, T_ref_50, n_ref, T_row);
+            lnp_cur -= (G0_OVER_RD * g_fac) * dz / fmaxf(150.0f, T_mid);
+            z_prev = z_agl;
+
+            float T_cur = eval_met_T(lnp_cur, z_surf + z_agl, z_50, T_ref_50, n_ref, T_row);
+            float P = fminf(P_max, fmaxf(P_min, expf(lnp_cur)));
+            float T = fminf(T_max, fmaxf(T_min, T_cur));
+            int idx = p * N_SUB + s;
+            sub_P[idx]  = P;
+            sub_T[idx]  = T;
+            sub_dz[idx] = c_dzq[s];
+            sub_na[idx] = 7.24297156e18f * (P / T);
+        }
     }
+
+    float aod_c = fminf(6.0f, fmaxf(0.05f, aod_p[p]));
+    float aod_i = fminf(5.0f, fmaxf(0.06f, aod_p[p]));
+    float alb_c = fminf(0.85f, fmaxf(0.005f, alb_p[p]));
+    x_prior[p*NX+0] = 2.0f; x_prior[p*NX+1] = logf(aod_c); x_prior[p*NX+2] = alb_c;
+    x_prior[p*NX+3] = 0.0f; x_prior[p*NX+4] = c_rrs_prior; x_prior[p*NX+5] = 0.0f;
+    x_init[p*NX+0]  = 2.5f; x_init[p*NX+1]  = logf(aod_i); x_init[p*NX+2]  = alb_c;
+    x_init[p*NX+3]  = 0.0f; x_init[p*NX+4]  = c_rrs_prior; x_init[p*NX+5]  = 0.0f;
 }
 
 __global__ void k_resample_l1b_spectra(
@@ -992,6 +1054,8 @@ __device__ __forceinline__ void layer_dm_from_taer(float tg, float tr, float ta,
     else { ts=t_tot; ss=ssa; }
 }
 
+#include "vector_rt_3stokes.cuh"
+
 template<int NG, int M_MODES, int N_ANC, bool DO_DELTAM>
 __global__ void k_doubling_low_aer_hyper(
     int n_act, int N_hr, bool need_jac, float thresh_low,
@@ -1617,6 +1681,90 @@ __global__ void k_compact_active(int P, const uint8_t* __restrict__ flags, int* 
     if (threadIdx.x==0 && blockIdx.x==0) { int c=0; for(int p=0;p<P;++p) if(flags[p]) act_list[c++]=p; *n_act_out=c; }
 }
 
+// Compute exact Rodgers OE posterior covariance S_x = (K^T S_eps^-1 K + S_a^-1)^-1,
+// Averaging Kernel diagonals A_ii = 1 - S_x[i,i]*S_a^-1[i], and DFS = tr(A) for every pixel!
+__global__ void k_oe_posterior_diagnostics(
+    int Pn, int N_nom,
+    const float* __restrict__ se_meas, const float* __restrict__ FK_nom,
+    const float* __restrict__ wl_nom, const float* __restrict__ r_ring,
+    const float* __restrict__ x_cur, const float* __restrict__ inv_sa,
+    float* __restrict__ diag_out,   // [Pn * 7]: sig_alh, sig_aod, sig_A0, sig_A1, ak_alh, ak_aod, dfs
+    float* __restrict__ cov4x4_out) // [Pn * 16]: upper-left 4x4 posterior covariance
+{
+    int p = blockIdx.x; if (p >= Pn) return;
+    int tid = threadIdx.x;
+    const float *se = se_meas + (size_t)p * N_nom;
+    const float *F  = FK_nom + (size_t)(p*5+0)*N_nom;
+    const float *K0 = FK_nom + (size_t)(p*5+1)*N_nom, *K1 = FK_nom + (size_t)(p*5+2)*N_nom;
+    const float *K2 = FK_nom + (size_t)(p*5+3)*N_nom, *K3 = FK_nom + (size_t)(p*5+4)*N_nom;
+    const float c_rrs = x_cur[p*NX+4];
+
+    float loc[21] = {0}; // upper triangle of 6x6 K^T S_eps^-1 K
+    for (int k = tid; k < N_nom; k += blockDim.x) {
+        float w = 1.0f / fmaxf(1e-12f, se[k]);
+        float rr = r_ring[k], fac = 1.0f + c_rrs * rr;
+        float dF = eval_dF_dl(F, wl_nom, k, N_nom);
+        float kv[NX] = {K0[k]*fac, K1[k]*fac, K2[k]*fac, K3[k]*fac, F[k]*rr, dF};
+        int id = 0;
+        for (int i = 0; i < NX; ++i)
+            for (int j = i; j < NX; ++j)
+                loc[id++] += w * kv[i] * kv[j];
+    }
+    __shared__ float sm[128][21];
+    for (int c = 0; c < 21; ++c) sm[tid][c] = loc[c];
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) for (int c = 0; c < 21; ++c) sm[tid][c] += sm[tid + s][c];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double A[NX][NX], Inv[NX][NX];
+        int id = 0;
+        for (int i = 0; i < NX; ++i) {
+            for (int j = i; j < NX; ++j) {
+                A[i][j] = sm[0][id]; A[j][i] = sm[0][id]; ++id;
+            }
+            for (int j = 0; j < NX; ++j) Inv[i][j] = (i == j) ? 1.0 : 0.0;
+            A[i][i] += (double)inv_sa[i];
+        }
+        // Full Gauss-Jordan inversion of 6x6 posterior precision matrix H = K^T S_e^-1 K + S_a^-1
+        for (int k = 0; k < NX; ++k) {
+            int pr = k; double mx = fabs(A[k][k]);
+            for (int r = k + 1; r < NX; ++r) if (fabs(A[r][k]) > mx) { mx = fabs(A[r][k]); pr = r; }
+            if (pr != k) {
+                for (int c = 0; c < NX; ++c) {
+                    double t = A[k][c]; A[k][c] = A[pr][c]; A[pr][c] = t;
+                    t = Inv[k][c]; Inv[k][c] = Inv[pr][c]; Inv[pr][c] = t;
+                }
+            }
+            double piv = A[k][k];
+            if (fabs(piv) < 1e-30) continue;
+            double ip = 1.0 / piv;
+            for (int c = 0; c < NX; ++c) { A[k][c] *= ip; Inv[k][c] *= ip; }
+            for (int r = 0; r < NX; ++r) {
+                if (r == k) continue;
+                double f = A[r][k];
+                for (int c = 0; c < NX; ++c) { A[r][c] -= f * A[k][c]; Inv[r][c] -= f * Inv[k][c]; }
+            }
+        }
+        float aod = expf(x_cur[p*NX+1]);
+        float s0 = (float)sqrt(fmax(0.0, Inv[0][0]));
+        float s1 = aod * (float)sqrt(fmax(0.0, Inv[1][1]));
+        float s2 = (float)sqrt(fmax(0.0, Inv[2][2]));
+        float s3 = (float)sqrt(fmax(0.0, Inv[3][3]));
+        float ak0 = (float)fmax(0.0, fmin(1.0, 1.0 - Inv[0][0] * (double)inv_sa[0]));
+        float ak1 = (float)fmax(0.0, fmin(1.0, 1.0 - Inv[1][1] * (double)inv_sa[1]));
+        float dfs = 0.0f;
+        for (int i = 0; i < 4; ++i) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[i][i] * (double)inv_sa[i]));
+
+        diag_out[p*7+0] = s0;  diag_out[p*7+1] = s1;  diag_out[p*7+2] = s2; diag_out[p*7+3] = s3;
+        diag_out[p*7+4] = ak0; diag_out[p*7+5] = ak1; diag_out[p*7+6] = dfs;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                cov4x4_out[p*16 + i*4 + j] = (float)Inv[i][j];
+    }
+}
+
 // ============================================================================
 // Swath Binary File Header (Version 2, float32 streaming!)
 //   Header (80 bytes):
@@ -1647,15 +1795,17 @@ struct SwathOutHeader {
     float elapsed_sec, throughput_px_s;
 };
 
-template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM>
+template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM, bool USE_VEC3 = false>
 void run_swath_engine(
     FILE* fin, FILE* fout, const SwathHeader& hdr,
     bool do_retrieve, int max_iter, int P_TILE, bool write_spectra,
     float thresh_low, float thresh_high, uint32_t mode_id, const char* mode_name)
 {
     constexpr int N = NG + 2, N2 = N * N, N_HIGH = M_SUM - 3, M_RBF = N_ANC + NP_TREND;
+    constexpr int DMAX = 3 * N, D2MAX = DMAX * DMAX;
     constexpr int BLK_RT  = (NG == 6) ? 64 : ((NG == 8) ? 128 : 144);
     constexpr int BLK_SOS = (NG == 6) ? 64 : 128;
+    if constexpr (USE_VEC3) { if (P_TILE > 64) P_TILE = 64; }
     const uint32_t P_total = hdr.P_total;
     const int N_hr = (int)hdr.N_hr, N_nom = (int)hdr.N_nom, K_lut = (int)hdr.K_lut;
 
@@ -1685,6 +1835,7 @@ void run_swath_engine(
     float *d_B,*d_sig,*d_tgas,*d_tray,*d_strat2s,*d_f4,*d_tgcol,*d_chap,*d_u,*d_dp,*d_dm,*d_pb,*d_mb;
     float *d_rb,*d_drz,*d_dra,*d_drA,*d_ta,*d_sa,*d_afa,*d_wa,*d_dwz,*d_alba,*d_tmsa,*d_dtz,*d_dta;
     float *d_Botc,*d_BotE,*d_Topc,*d_TopE,*d_Raer,*d_Taer,*d_dRaer,*d_dTaer,*d_drA_a,*d_Ra,*d_Ka,*d_rw,*d_FKhr,*d_FKnom,*d_FKtr,*d_Fonly;
+    float *d_gsf = nullptr;
     df64 *d_rm,*d_drzm,*d_dram;
 
     al(&d_sza,P_TILE); al(&d_vza,P_TILE); al(&d_raa,P_TILE);
@@ -1703,10 +1854,18 @@ void run_swath_engine(
     al(&d_ta,(size_t)P_TILE*N_ANC*N_LAY); al(&d_sa,(size_t)P_TILE*N_ANC*N_LAY); al(&d_afa,(size_t)P_TILE*N_ANC*N_LAY);
     al(&d_wa,P_TILE*N_LAY); al(&d_dwz,P_TILE*N_LAY); al(&d_alba,P_TILE*N_ANC);
     al(&d_tmsa,P_TILE*N_ANC); al(&d_dtz,P_TILE*N_ANC); al(&d_dta,P_TILE*N_ANC);
-    al(&d_Botc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_BotE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
-    al(&d_Topc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_TopE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
-    al(&d_Raer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_Taer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
-    al(&d_dRaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_dTaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
+    if constexpr (USE_VEC3) {
+        al(&d_gsf,   (size_t)P_TILE*3*6*M_MODES*N);
+        al(&d_Botc,  (size_t)P_TILE*N_ANC*3*K_TROPO*4*D2MAX); al(&d_BotE,  (size_t)P_TILE*N_ANC*3*K_TROPO*DMAX);
+        al(&d_Topc,  (size_t)P_TILE*N_ANC*3*K_TROPO*4*D2MAX); al(&d_TopE,  (size_t)P_TILE*N_ANC*3*K_TROPO*DMAX);
+        al(&d_Raer,  (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX); al(&d_Taer,  (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX);
+        al(&d_dRaer, (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX); al(&d_dTaer, (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX);
+    } else {
+        al(&d_Botc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_BotE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
+        al(&d_Topc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_TopE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
+        al(&d_Raer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_Taer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
+        al(&d_dRaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_dTaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
+    }
     al(&d_rm,(size_t)P_TILE*N_ANC*M_MODES); al(&d_drzm,(size_t)P_TILE*N_ANC*M_MODES); al(&d_dram,(size_t)P_TILE*N_ANC*M_MODES);
     al(&d_drA_a,P_TILE*N_ANC); al(&d_Ra,P_TILE*N_ANC); al(&d_Ka,P_TILE*4*N_ANC);
     al(&d_rw,P_TILE*4*M_RBF); al(&d_FKhr,(size_t)P_TILE*5*N_hr);
@@ -1742,9 +1901,16 @@ void run_swath_engine(
             Pn, N_hr, d_sig, d_sT, d_sdz, d_sna, d_zl, d_chap, d_rsig, d_rb2, d_ca0, d_ca1, d_ca2, d_wlhr, d_sza, d_vza, d_raa,
             d_tgas, d_tray, d_strat2s, d_f4, d_tgcol);
         k_select_anchors_fps<N_ANC><<<Pn, 256, N_hr*4>>>(Pn, N_hr, d_f4, d_tgcol, d_awl);
-        k_precompute_rayleigh_composites<NG, M_MODES, N_ANC, DO_DELTAM><<<Pn*N_ANC*3, BLK_RT>>>(
-            Pn, N_hr, d_awl, d_tgas, d_tray, d_rb2, d_chap, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
-            d_Botc, d_BotE, d_Topc, d_TopE);
+        if constexpr (USE_VEC3) {
+            k_build_gsf_vec3<NG, M_MODES><<<Pn*3, N>>>(Pn, d_u, d_gsf);
+            k_precompute_rayleigh_composites_vec3<NG, M_MODES, N_ANC, DO_DELTAM><<<Pn*N_ANC*3, 128>>>(
+                Pn, N_hr, d_awl, d_tgas, d_tray, d_rb2, d_chap, d_u, d_dp, d_dm, d_dmus, d_gsf,
+                d_Botc, d_BotE, d_Topc, d_TopE);
+        } else {
+            k_precompute_rayleigh_composites<NG, M_MODES, N_ANC, DO_DELTAM><<<Pn*N_ANC*3, BLK_RT>>>(
+                Pn, N_hr, d_awl, d_tgas, d_tray, d_rb2, d_chap, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
+                d_Botc, d_BotE, d_Topc, d_TopE);
+        }
     };
 
     auto eval_compact = [&](int n_act, bool need_jac, const float* d_xin, float* d_out_compact) {
@@ -1753,13 +1919,23 @@ void run_swath_engine(
         k_assemble_anchor_hyper<M_MODES, N_ANC, DO_DELTAM><<<(n_act*N_ANC+127)/128, 128>>>(
             n_act, N_hr, need_jac, d_al, d_awl, d_xin, d_tgas, d_tray, d_zl, d_chap, d_rb2, d_wlhr, d_sza, d_vza, d_raa,
             d_ta, d_sa, d_afa, d_wa, d_dwz, d_ab, d_alba, d_tmsa, d_dtz, d_dta);
-        k_doubling_low_aer_hyper<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3*MAX_AER_L, BLK_RT>>>(
-            n_act, N_hr, need_jac, thresh_low, d_al, d_awl, d_ab, d_xin, d_wa, d_tgas, d_tray, d_rb2, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
-            d_Raer, d_Taer, d_dRaer, d_dTaer);
-        k_sos_low_hyper_adjoint<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3, BLK_SOS>>>(
-            n_act, need_jac, d_al, d_ab, d_xin, d_wa, d_dwz, d_ta, d_alba, d_chap, d_u,
-            d_Botc, d_BotE, d_Topc, d_TopE, d_Raer, d_Taer, d_dRaer, d_dTaer,
-            d_rm, d_drA_a, d_drzm, d_dram);
+        if constexpr (USE_VEC3) {
+            k_doubling_low_aer_vec3<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3*MAX_AER_L, 128>>>(
+                n_act, N_hr, need_jac, thresh_low, d_al, d_awl, d_ab, d_xin, d_wa, d_tgas, d_tray, d_rb2, d_u, d_dp, d_dm, d_dmus, d_gsf,
+                d_Raer, d_Taer, d_dRaer, d_dTaer);
+            k_sos_low_vec3_adjoint<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3, 128>>>(
+                n_act, need_jac, d_al, d_ab, d_xin, d_wa, d_dwz, d_ta, d_alba, d_chap, d_u,
+                d_Botc, d_BotE, d_Topc, d_TopE, d_Raer, d_Taer, d_dRaer, d_dTaer,
+                d_rm, d_drA_a, d_drzm, d_dram);
+        } else {
+            k_doubling_low_aer_hyper<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3*MAX_AER_L, BLK_RT>>>(
+                n_act, N_hr, need_jac, thresh_low, d_al, d_awl, d_ab, d_xin, d_wa, d_tgas, d_tray, d_rb2, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
+                d_Raer, d_Taer, d_dRaer, d_dTaer);
+            k_sos_low_hyper_adjoint<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3, BLK_SOS>>>(
+                n_act, need_jac, d_al, d_ab, d_xin, d_wa, d_dwz, d_ta, d_alba, d_chap, d_u,
+                d_Botc, d_BotE, d_Topc, d_TopE, d_Raer, d_Taer, d_dRaer, d_dTaer,
+                d_rm, d_drA_a, d_drzm, d_dram);
+        }
         k_rt_high_hyper_adjoint<NG, M_MODES, M_SUM, M_JAC, N_ANC, DO_DELTAM><<<n_act*N_ANC*N_HIGH, BLK_RT>>>(
             n_act, N_hr, need_jac, thresh_high, d_al, d_awl, d_ab, d_xin, d_wa, d_dwz, d_ta, d_sa, d_afa, d_tgas, d_tray, d_rb2,
             d_chap, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb, d_rm, d_drzm, d_dram);
@@ -1888,6 +2064,7 @@ void run_swath_engine(
     cudaFree(d_pb); cudaFree(d_mb); cudaFree(d_rb); cudaFree(d_drz); cudaFree(d_dra); cudaFree(d_drA);
     cudaFree(d_ta); cudaFree(d_sa); cudaFree(d_afa); cudaFree(d_wa); cudaFree(d_dwz); cudaFree(d_alba);
     cudaFree(d_tmsa); cudaFree(d_dtz); cudaFree(d_dta);
+    if (d_gsf) cudaFree(d_gsf);
     cudaFree(d_Botc); cudaFree(d_BotE); cudaFree(d_Topc); cudaFree(d_TopE);
     cudaFree(d_Raer); cudaFree(d_Taer); cudaFree(d_dRaer); cudaFree(d_dTaer);
     cudaFree(d_rm); cudaFree(d_drzm); cudaFree(d_dram); cudaFree(d_drA_a); cudaFree(d_Ra); cudaFree(d_Ka);
@@ -1895,16 +2072,21 @@ void run_swath_engine(
 }
 
 #ifdef HAVE_HDF5
-template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM>
+template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM, bool USE_VEC3 = false>
 void run_orbit_hdf5_engine(
-    const std::string& l1b_path, const std::string& l2_path, const std::string& lut_path,
+    const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
+    const std::string& met_path, const std::string& lut_path, const std::string& nc_out_path,
     FILE* fout, bool do_retrieve, int max_iter, int P_TILE, bool write_spectra,
-    float qa_min, int max_pixels, bool fit_ring, bool fit_shift, bool use_au_scale,
-    float thresh_low, float thresh_high, uint32_t mode_id, const char* mode_name)
+    float qa_min, int max_pixels, bool fit_ring, bool fit_shift, bool use_au_scale, bool use_per_px_met,
+    float cloud_refl_max, float thresh_low, float thresh_high, uint32_t mode_id, const char* mode_name)
 {
     constexpr int N = NG + 2, N2 = N * N, N_HIGH = M_SUM - 3, M_RBF = N_ANC + NP_TREND;
+    constexpr int DMAX = 3 * N, D2MAX = DMAX * DMAX;
     constexpr int BLK_RT  = (NG == 6) ? 64 : ((NG == 8) ? 128 : 144);
     constexpr int BLK_SOS = (NG == 6) ? 64 : 128;
+    if constexpr (USE_VEC3) {
+        if (P_TILE > 64) P_TILE = 64; // Keep 3-Stokes composite VRAM under ~650 MB!
+    }
 
     auto t_wall0 = std::chrono::steady_clock::now();
 
@@ -1950,16 +2132,24 @@ void run_orbit_hdf5_engine(
     CUDA_CHECK(cudaMemcpyToSymbol(c_lnp_ref, lnp_ref.data(), n_ref * sizeof(float)));
     CUDA_CHECK(cudaMemcpyToSymbol(c_T_ref, T_ref.data(), n_ref * sizeof(float)));
 
-    // 2. Index real S5P orbit directly via libhdf5 (~0.2s for 350k+ pixels)
+    // 2. Load optional synoptic meteorology grid (.metbin) & index real S5P orbit via libhdf5
+    met_prof::MetGrid met_grid;
+    std::string met_src = use_per_px_met ? "AFGL_seasonal_climatology" : "US76_standard";
+    if (!met_path.empty()) {
+        if (met_prof::load_metbin(met_path, met_grid)) met_src = "ECMWF_IFS_synoptic:" + met_path;
+    }
+
     auto t_idx0 = std::chrono::steady_clock::now();
-    s5p_h5::OrbitIndex oidx = s5p_h5::index_s5p_orbit(l1b_path, l2_path, wl_nom.front(), wl_nom.back(), qa_min, max_pixels);
-    const uint32_t P_total = (uint32_t)oidx.pixels.size();
+    s5p_h5::OrbitIndex oidx = s5p_h5::index_s5p_orbit(
+        l1b_path, l2_path, cloud_path, met_grid, wl_nom.front(), wl_nom.back(), qa_min, max_pixels, cloud_refl_max);
+    const uint32_t P_cand = (uint32_t)oidx.pixels.size();
     const int n_ch_win = oidx.n_ch_win;
     const float dau2 = use_au_scale ? oidx.dau2 : 1.0f;
     double idx_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_idx0).count();
-    printf("[S5P-HDF5] indexed %u valid pixels (%dx%d grid, Band-6 win [%d..%d) = %d ch, d_AU=%.5f -> dau2=%.5f) in %.2fs\n",
-           P_total, oidx.n_scan, oidx.n_gpx, oidx.ch0, oidx.ch1, n_ch_win, oidx.esd_au, dau2, idx_sec);
-    if (P_total == 0) { fprintf(stderr, "[S5P-HDF5] No valid pixels matched qa>=%.2f\n", qa_min); return; }
+    printf("[S5P-HDF5] indexed %u %s pixels (%dx%d grid, Band-6 win [%d..%d) = %d ch, d_AU=%.5f -> dau2=%.5f, met=%s) in %.2fs\n",
+           P_cand, oidx.pure_l1b ? "pure-L1B candidate" : "valid L2-matched",
+           oidx.n_scan, oidx.n_gpx, oidx.ch0, oidx.ch1, n_ch_win, oidx.esd_au, dau2, met_src.c_str(), idx_sec);
+    if (P_cand == 0) { fprintf(stderr, "[S5P-HDF5] No valid pixels matched\n"); return; }
 
     // 3. Allocate GPU buffers (flat ~550 MB VRAM for ANY orbit size!)
     cublasHandle_t cublas; CUBLAS_CHECK(cublasCreate(&cublas));
@@ -1970,17 +2160,21 @@ void run_orbit_hdf5_engine(
     float *d_rsig=up(ray_sig), *d_rb2=up(ray_b2), *d_ca0=up(cia_a0), *d_ca1=up(cia_a1), *d_ca2=up(cia_a2);
     float *d_wlwin = up(oidx.wl_win);
 
-    float *d_sza,*d_vza,*d_raa,*d_surfp,*d_aodp,*d_albp,*d_zsurf,*d_rawrad,*d_rawndb;
+    float *d_sza,*d_vza,*d_raa,*d_surfp,*d_zsurfin,*d_Tmet,*d_aodp,*d_albp,*d_zsurf,*d_rawrad,*d_rawndb;
+    float *d_diag,*d_cov4;
     uint8_t *d_rawql; int *d_gpx;
     float *d_sp,*d_sT,*d_sdz,*d_sna,*d_zl,*d_y,*d_se,*d_xc,*d_xt,*d_xp,*d_isa,*d_cc,*d_chi2,*d_gam;
     uint8_t *d_af,*d_dmus; int *d_ic,*d_al,*d_na,*d_awl,*d_ab;
     float *d_B,*d_sig,*d_tgas,*d_tray,*d_strat2s,*d_f4,*d_tgcol,*d_chap,*d_u,*d_dp,*d_dm,*d_pb,*d_mb;
     float *d_rb,*d_drz,*d_dra,*d_drA,*d_ta,*d_sa,*d_afa,*d_wa,*d_dwz,*d_alba,*d_tmsa,*d_dtz,*d_dta;
     float *d_Botc,*d_BotE,*d_Topc,*d_TopE,*d_Raer,*d_Taer,*d_dRaer,*d_dTaer,*d_drA_a,*d_Ra,*d_Ka,*d_rw,*d_FKhr,*d_FKnom,*d_FKtr,*d_Fonly;
+    float *d_gsf = nullptr;
     df64 *d_rm,*d_drzm,*d_dram;
 
     al(&d_sza,P_TILE); al(&d_vza,P_TILE); al(&d_raa,P_TILE); al(&d_surfp,P_TILE);
+    al(&d_zsurfin,P_TILE); al(&d_Tmet,(size_t)P_TILE*N_MET_P);
     al(&d_aodp,P_TILE); al(&d_albp,P_TILE); al(&d_zsurf,P_TILE); al(&d_gpx,P_TILE);
+    al(&d_diag,P_TILE*7); al(&d_cov4,P_TILE*16);
     al(&d_rawrad,(size_t)P_TILE*n_ch_win); al(&d_rawndb,(size_t)P_TILE*n_ch_win); al(&d_rawql,(size_t)P_TILE*n_ch_win);
     al(&d_sp,(size_t)P_TILE*N_SUB); al(&d_sT,(size_t)P_TILE*N_SUB); al(&d_sdz,(size_t)P_TILE*N_SUB); al(&d_sna,(size_t)P_TILE*N_SUB);
     al(&d_zl,(size_t)P_TILE*(N_LAY+1)); al(&d_y,(size_t)P_TILE*N_nom); al(&d_se,(size_t)P_TILE*N_nom);
@@ -1997,19 +2191,28 @@ void run_orbit_hdf5_engine(
     al(&d_ta,(size_t)P_TILE*N_ANC*N_LAY); al(&d_sa,(size_t)P_TILE*N_ANC*N_LAY); al(&d_afa,(size_t)P_TILE*N_ANC*N_LAY);
     al(&d_wa,P_TILE*N_LAY); al(&d_dwz,P_TILE*N_LAY); al(&d_alba,P_TILE*N_ANC);
     al(&d_tmsa,P_TILE*N_ANC); al(&d_dtz,P_TILE*N_ANC); al(&d_dta,P_TILE*N_ANC);
-    al(&d_Botc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_BotE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
-    al(&d_Topc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_TopE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
-    al(&d_Raer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_Taer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
-    al(&d_dRaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_dTaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
+    if constexpr (USE_VEC3) {
+        al(&d_gsf,   (size_t)P_TILE*3*6*M_MODES*N);
+        al(&d_Botc,  (size_t)P_TILE*N_ANC*3*K_TROPO*4*D2MAX); al(&d_BotE,  (size_t)P_TILE*N_ANC*3*K_TROPO*DMAX);
+        al(&d_Topc,  (size_t)P_TILE*N_ANC*3*K_TROPO*4*D2MAX); al(&d_TopE,  (size_t)P_TILE*N_ANC*3*K_TROPO*DMAX);
+        al(&d_Raer,  (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX); al(&d_Taer,  (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX);
+        al(&d_dRaer, (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX); al(&d_dTaer, (size_t)P_TILE*N_ANC*3*MAX_AER_L*D2MAX);
+    } else {
+        al(&d_Botc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_BotE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
+        al(&d_Topc,(size_t)P_TILE*N_ANC*3*K_TROPO*4*N2); al(&d_TopE,(size_t)P_TILE*N_ANC*3*K_TROPO*N);
+        al(&d_Raer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_Taer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
+        al(&d_dRaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2); al(&d_dTaer,(size_t)P_TILE*N_ANC*3*MAX_AER_L*N2);
+    }
     al(&d_rm,(size_t)P_TILE*N_ANC*M_MODES); al(&d_drzm,(size_t)P_TILE*N_ANC*M_MODES); al(&d_dram,(size_t)P_TILE*N_ANC*M_MODES);
     al(&d_drA_a,P_TILE*N_ANC); al(&d_Ra,P_TILE*N_ANC); al(&d_Ka,P_TILE*4*N_ANC);
     al(&d_rw,P_TILE*4*M_RBF); al(&d_FKhr,(size_t)P_TILE*5*N_hr);
     al(&d_FKnom,(size_t)P_TILE*5*N_nom); al(&d_FKtr,(size_t)P_TILE*5*N_nom); al(&d_Fonly,(size_t)P_TILE*N_nom);
 
+    float alb_sigma = oidx.pure_l1b ? 0.12f : 0.015f; // Relax albedo prior in pure-L1B mode without DLER
     float h_isa[NX] = {
         1.0f / (4.0f * 4.0f),
         1.0f / (1.5f * 1.5f),
-        1.0f / (0.015f * 0.015f),
+        1.0f / (alb_sigma * alb_sigma),
         1.0f / (0.04f * 0.04f),
         fit_ring  ? (1.0f / (0.6f * 0.6f))   : 1.0e12f,
         fit_shift ? (1.0f / (0.012f * 0.012f)) : 1.0e12f,
@@ -2022,22 +2225,29 @@ void run_orbit_hdf5_engine(
     s5p_h5::TileRing ring;
     for (int s = 0; s < 2; ++s) {
         auto& sl = ring.slots[s];
-        pal(&sl.sza, P_TILE); pal(&sl.vza, P_TILE); pal(&sl.raa, P_TILE); pal(&sl.surf_p, P_TILE);
+        pal(&sl.sza, P_TILE); pal(&sl.vza, P_TILE); pal(&sl.raa, P_TILE); pal(&sl.surf_p, P_TILE); pal(&sl.z_surf_in, P_TILE);
         pal(&sl.aod_p, P_TILE); pal(&sl.alb_p, P_TILE); pal(&sl.lat, P_TILE); pal(&sl.lon, P_TILE); pal(&sl.op_alh, P_TILE);
-        pal(&sl.scanline, P_TILE); pal(&sl.gpx, P_TILE);
+        pal(&sl.T_met, (size_t)P_TILE * N_MET_P);
+        pal(&sl.scanline, P_TILE); pal(&sl.gpx, P_TILE); pal(&sl.glint_risk, P_TILE);
         pal(&sl.raw_rad, (size_t)P_TILE * n_ch_win);
         pal(&sl.raw_ndb, (size_t)P_TILE * n_ch_win);
         pal(&sl.raw_ql,  (size_t)P_TILE * n_ch_win);
     }
-    float *h_xo, *h_zsurf, *h_chi2, *h_Fout, *h_Yout; int *h_ic;
+    float *h_xo, *h_zsurf, *h_chi2, *h_diag, *h_cov4, *h_Fout, *h_Yout; int *h_ic;
     pal(&h_xo, P_TILE * NX); pal(&h_zsurf, P_TILE); pal(&h_chi2, P_TILE); pal(&h_ic, P_TILE);
+    pal(&h_diag, P_TILE * 7); pal(&h_cov4, P_TILE * 16);
     pal(&h_Fout, (size_t)P_TILE * N_nom); pal(&h_Yout, (size_t)P_TILE * N_nom);
 
+    std::vector<nc4_out::PixelResultRecord> nc_recs;
+    if (!nc_out_path.empty()) nc_recs.reserve(P_cand);
+
     // Reserve output header ("SORB" v1)
-    OrbitOutHeader ohdr{SORB_MAGIC, 1, P_total, (uint32_t)N_nom, (uint32_t)oidx.n_scan, (uint32_t)oidx.n_gpx,
+    OrbitOutHeader ohdr{SORB_MAGIC, 1, 0, (uint32_t)N_nom, (uint32_t)oidx.n_scan, (uint32_t)oidx.n_gpx,
                         write_spectra ? 1u : 0u, mode_id, 0.0f, 0.0f, 0.0f, dau2};
-    fwrite(&ohdr, sizeof(OrbitOutHeader), 1, fout);
-    fwrite(wl_nom.data(), sizeof(float), N_nom, fout);
+    if (fout) {
+        fwrite(&ohdr, sizeof(OrbitOutHeader), 1, fout);
+        fwrite(wl_nom.data(), sizeof(float), N_nom, fout);
+    }
 
     const float one = 1.0f, zero = 0.0f;
     auto precompute_tile = [&](int Pn) {
@@ -2049,9 +2259,16 @@ void run_orbit_hdf5_engine(
             Pn, N_hr, d_sig, d_sT, d_sdz, d_sna, d_zl, d_chap, d_rsig, d_rb2, d_ca0, d_ca1, d_ca2, d_wlhr, d_sza, d_vza, d_raa,
             d_tgas, d_tray, d_strat2s, d_f4, d_tgcol);
         k_select_anchors_fps<N_ANC><<<Pn, 256, N_hr*4>>>(Pn, N_hr, d_f4, d_tgcol, d_awl);
-        k_precompute_rayleigh_composites<NG, M_MODES, N_ANC, DO_DELTAM><<<Pn*N_ANC*3, BLK_RT>>>(
-            Pn, N_hr, d_awl, d_tgas, d_tray, d_rb2, d_chap, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
-            d_Botc, d_BotE, d_Topc, d_TopE);
+        if constexpr (USE_VEC3) {
+            k_build_gsf_vec3<NG, M_MODES><<<Pn*3, N>>>(Pn, d_u, d_gsf);
+            k_precompute_rayleigh_composites_vec3<NG, M_MODES, N_ANC, DO_DELTAM><<<Pn*N_ANC*3, 128>>>(
+                Pn, N_hr, d_awl, d_tgas, d_tray, d_rb2, d_chap, d_u, d_dp, d_dm, d_dmus, d_gsf,
+                d_Botc, d_BotE, d_Topc, d_TopE);
+        } else {
+            k_precompute_rayleigh_composites<NG, M_MODES, N_ANC, DO_DELTAM><<<Pn*N_ANC*3, BLK_RT>>>(
+                Pn, N_hr, d_awl, d_tgas, d_tray, d_rb2, d_chap, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
+                d_Botc, d_BotE, d_Topc, d_TopE);
+        }
     };
 
     auto eval_compact = [&](int n_act, bool need_jac, const float* d_xin, float* d_out_compact) {
@@ -2060,13 +2277,23 @@ void run_orbit_hdf5_engine(
         k_assemble_anchor_hyper<M_MODES, N_ANC, DO_DELTAM><<<(n_act*N_ANC+127)/128, 128>>>(
             n_act, N_hr, need_jac, d_al, d_awl, d_xin, d_tgas, d_tray, d_zl, d_chap, d_rb2, d_wlhr, d_sza, d_vza, d_raa,
             d_ta, d_sa, d_afa, d_wa, d_dwz, d_ab, d_alba, d_tmsa, d_dtz, d_dta);
-        k_doubling_low_aer_hyper<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3*MAX_AER_L, BLK_RT>>>(
-            n_act, N_hr, need_jac, thresh_low, d_al, d_awl, d_ab, d_xin, d_wa, d_tgas, d_tray, d_rb2, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
-            d_Raer, d_Taer, d_dRaer, d_dTaer);
-        k_sos_low_hyper_adjoint<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3, BLK_SOS>>>(
-            n_act, need_jac, d_al, d_ab, d_xin, d_wa, d_dwz, d_ta, d_alba, d_chap, d_u,
-            d_Botc, d_BotE, d_Topc, d_TopE, d_Raer, d_Taer, d_dRaer, d_dTaer,
-            d_rm, d_drA_a, d_drzm, d_dram);
+        if constexpr (USE_VEC3) {
+            k_doubling_low_aer_vec3<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3*MAX_AER_L, 128>>>(
+                n_act, N_hr, need_jac, thresh_low, d_al, d_awl, d_ab, d_xin, d_wa, d_tgas, d_tray, d_rb2, d_u, d_dp, d_dm, d_dmus, d_gsf,
+                d_Raer, d_Taer, d_dRaer, d_dTaer);
+            k_sos_low_vec3_adjoint<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3, 128>>>(
+                n_act, need_jac, d_al, d_ab, d_xin, d_wa, d_dwz, d_ta, d_alba, d_chap, d_u,
+                d_Botc, d_BotE, d_Topc, d_TopE, d_Raer, d_Taer, d_dRaer, d_dTaer,
+                d_rm, d_drA_a, d_drzm, d_dram);
+        } else {
+            k_doubling_low_aer_hyper<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3*MAX_AER_L, BLK_RT>>>(
+                n_act, N_hr, need_jac, thresh_low, d_al, d_awl, d_ab, d_xin, d_wa, d_tgas, d_tray, d_rb2, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb,
+                d_Raer, d_Taer, d_dRaer, d_dTaer);
+            k_sos_low_hyper_adjoint<NG, M_MODES, N_ANC, DO_DELTAM><<<n_act*N_ANC*3, BLK_SOS>>>(
+                n_act, need_jac, d_al, d_ab, d_xin, d_wa, d_dwz, d_ta, d_alba, d_chap, d_u,
+                d_Botc, d_BotE, d_Topc, d_TopE, d_Raer, d_Taer, d_dRaer, d_dTaer,
+                d_rm, d_drA_a, d_drzm, d_dram);
+        }
         k_rt_high_hyper_adjoint<NG, M_MODES, M_SUM, M_JAC, N_ANC, DO_DELTAM><<<n_act*N_ANC*N_HIGH, BLK_RT>>>(
             n_act, N_hr, need_jac, thresh_high, d_al, d_awl, d_ab, d_xin, d_wa, d_dwz, d_ta, d_sa, d_afa, d_tgas, d_tray, d_rb2,
             d_chap, d_u, d_dp, d_dm, d_dmus, d_pb, d_mb, d_rm, d_drzm, d_dram);
@@ -2084,7 +2311,8 @@ void run_orbit_hdf5_engine(
     for (int i = 0; i < P_TILE; ++i) hal0[i] = i;
 
     // 4. Launch background HDF5 scanline streamer thread!
-    std::thread prod(s5p_h5::producer_stream_l1b, std::cref(l1b_path), std::cref(oidx), P_TILE, &ring);
+    float solar_758_ref = solar_nom.front();
+    std::thread prod(s5p_h5::producer_stream_l1b, std::cref(l1b_path), std::cref(oidx), solar_758_ref, P_TILE, &ring);
 
     double gpu_sec = 0.0;
     uint32_t done_px = 0;
@@ -2104,23 +2332,25 @@ void run_orbit_hdf5_engine(
         int Pn = sl.count;
         auto tg0 = std::chrono::steady_clock::now();
 
-        // Compact H2D (~780 bytes/px instead of 3,600 bytes/px!)
-        CUDA_CHECK(cudaMemcpy(d_sza,    sl.sza,    Pn * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_vza,    sl.vza,    Pn * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_raa,    sl.raa,    Pn * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_surfp,  sl.surf_p, Pn * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_aodp,   sl.aod_p,  Pn * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_albp,   sl.alb_p,  Pn * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_gpx,    sl.gpx,    Pn * sizeof(int),   cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_rawrad, sl.raw_rad, (size_t)Pn * n_ch_win * sizeof(float),   cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_rawndb, sl.raw_ndb, (size_t)Pn * n_ch_win * sizeof(float),   cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_rawql,  sl.raw_ql,  (size_t)Pn * n_ch_win * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        // Compact H2D
+        CUDA_CHECK(cudaMemcpy(d_sza,     sl.sza,       Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vza,     sl.vza,       Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_raa,     sl.raa,       Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_surfp,   sl.surf_p,    Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_zsurfin, sl.z_surf_in, Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_Tmet,    sl.T_met,     (size_t)Pn * N_MET_P * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_aodp,    sl.aod_p,     Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_albp,    sl.alb_p,     Pn * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_gpx,     sl.gpx,       Pn * sizeof(int),   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rawrad,  sl.raw_rad,   (size_t)Pn * n_ch_win * sizeof(float),   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rawndb,  sl.raw_ndb,   (size_t)Pn * n_ch_win * sizeof(float),   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rawql,   sl.raw_ql,    (size_t)Pn * n_ch_win * sizeof(uint8_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_al, hal0.data(), Pn * sizeof(int), cudaMemcpyHostToDevice));
 
-        // GPU-side per-pixel atmosphere builder & L1B spectral resampler!
-        k_build_atmosphere<<<(Pn * N_SUB + 255) / 256, 256>>>(
-            Pn, n_ref, bh.P_min, bh.P_max, bh.T_min, bh.T_max, c_rrs_prior,
-            d_surfp, d_aodp, d_albp, d_zsurf, d_sp, d_sT, d_sdz, d_sna, d_zl, d_xc, d_xp);
+        // GPU-side per-pixel hydrostatic atmosphere builder & L1B spectral resampler!
+        k_build_atmosphere<<<(Pn + 63) / 64, 64>>>(
+            Pn, n_ref, bh.P_min, bh.P_max, bh.T_min, bh.T_max, c_rrs_prior, use_per_px_met,
+            d_surfp, d_zsurfin, d_Tmet, d_aodp, d_albp, d_zsurf, d_sp, d_sT, d_sdz, d_sna, d_zl, d_xc, d_xp);
         k_resample_l1b_spectra<<<Pn, 128>>>(
             Pn, N_nom, n_ch_win, dau2, d_gpx, d_sza, d_wlwin,
             d_rawrad, d_rawndb, d_rawql, d_wlnom, d_solnom, d_y, d_se);
@@ -2132,6 +2362,8 @@ void run_orbit_hdf5_engine(
             CUDA_CHECK(cudaMemcpy(h_xo, d_xc, Pn * NX * 4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_zsurf, d_zsurf, Pn * 4, cudaMemcpyDeviceToHost));
             for (int i = 0; i < Pn; ++i) { h_chi2[i] = 0.0f; h_ic[i] = 0; }
+            memset(h_diag, 0, Pn * 7 * sizeof(float));
+            memset(h_cov4, 0, Pn * 16 * sizeof(float));
             if (write_spectra) {
                 k_extract_f_nom_cal<<<(Pn*N_nom+255)/256, 256>>>(Pn, N_nom, 1, d_FKtr, d_xc, d_wlnom, d_rring, d_Fonly);
                 CUDA_CHECK(cudaMemcpy(h_Fout, d_Fonly, (size_t)Pn * N_nom * 4, cudaMemcpyDeviceToHost));
@@ -2154,6 +2386,11 @@ void run_orbit_hdf5_engine(
                 k_compact_active<<<1, 1>>>(Pn, d_af, d_al, d_na);
                 CUDA_CHECK(cudaMemcpy(&n_act, d_na, 4, cudaMemcpyDeviceToHost));
             }
+            if (!nc_out_path.empty()) {
+                k_oe_posterior_diagnostics<<<Pn, 128>>>(Pn, N_nom, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_isa, d_diag, d_cov4);
+                CUDA_CHECK(cudaMemcpy(h_diag, d_diag, Pn * 7 * 4,  cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_cov4, d_cov4, Pn * 16 * 4, cudaMemcpyDeviceToHost));
+            }
             CUDA_CHECK(cudaMemcpy(h_xo,    d_xc,    Pn * NX * 4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_zsurf, d_zsurf, Pn * 4,      cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_chi2,  d_chi2,  Pn * 4,      cudaMemcpyDeviceToHost));
@@ -2167,19 +2404,48 @@ void run_orbit_hdf5_engine(
         CUDA_CHECK(cudaDeviceSynchronize());
         gpu_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
 
-        // Stream output records: 15 floats + optional (y_meas[N_nom], F_fit[N_nom])
+        // Stream binary .orbitout records + optional CF-NetCDF4 records
         for (int i = 0; i < Pn; ++i) {
-            float z_agl = h_xo[i*NX+0], z_amsl = z_agl + h_zsurf[i];
-            float rec[15] = {
-                (float)sl.scanline[i], (float)sl.gpx[i], sl.lat[i], sl.lon[i],
-                h_zsurf[i], sl.op_alh[i], z_amsl, z_agl,
-                expf(h_xo[i*NX+1]), h_xo[i*NX+2], h_xo[i*NX+3],
-                h_xo[i*NX+4], h_xo[i*NX+5], h_chi2[i], (float)h_ic[i]
-            };
-            fwrite(rec, sizeof(float), 15, fout);
-            if (write_spectra) {
-                fwrite(h_Yout + (size_t)i * N_nom, sizeof(float), N_nom, fout);
-                fwrite(h_Fout + (size_t)i * N_nom, sizeof(float), N_nom, fout);
+            float z_agl = h_xo[i*NX+0], z_amsl = z_agl + h_zsurf[i], aod_r = expf(h_xo[i*NX+1]);
+            if (fout) {
+                float rec[15] = {
+                    (float)sl.scanline[i], (float)sl.gpx[i], sl.lat[i], sl.lon[i],
+                    h_zsurf[i], sl.op_alh[i], z_amsl, z_agl,
+                    aod_r, h_xo[i*NX+2], h_xo[i*NX+3],
+                    h_xo[i*NX+4], h_xo[i*NX+5], h_chi2[i], (float)h_ic[i]
+                };
+                fwrite(rec, sizeof(float), 15, fout);
+                if (write_spectra) {
+                    fwrite(h_Yout + (size_t)i * N_nom, sizeof(float), N_nom, fout);
+                    fwrite(h_Fout + (size_t)i * N_nom, sizeof(float), N_nom, fout);
+                }
+            }
+            if (!nc_out_path.empty()) {
+                nc4_out::PixelResultRecord r{};
+                r.scanline = sl.scanline[i]; r.gpx = sl.gpx[i];
+                r.lat = sl.lat[i]; r.lon = sl.lon[i];
+                r.z_surf_km = h_zsurf[i]; r.op_alh_km = sl.op_alh[i];
+                r.z_amsl_km = z_amsl; r.z_agl_km = z_agl;
+                r.aod = aod_r; r.A0 = h_xo[i*NX+2]; r.A1 = h_xo[i*NX+3];
+                r.c_rrs = h_xo[i*NX+4]; r.dl_nm = h_xo[i*NX+5];
+                r.chi2_dof = h_chi2[i]; r.n_iter = h_ic[i];
+                r.sig_alh_km = h_diag[i*7+0]; r.sig_aod = h_diag[i*7+1];
+                r.sig_A0 = h_diag[i*7+2]; r.sig_A1 = h_diag[i*7+3];
+                r.ak_alh = h_diag[i*7+4]; r.ak_aod = h_diag[i*7+5]; r.dfs = h_diag[i*7+6];
+                memcpy(r.cov4x4, h_cov4 + i*16, 16 * sizeof(float));
+                // Compute formal continuous qa_value [0..1] & processing_quality_flags
+                uint32_t pqf = nc4_out::PQF_SUCCESS;
+                float q = 1.0f;
+                if (r.n_iter >= max_iter) { pqf |= nc4_out::PQF_MAX_ITER; q *= 0.85f; }
+                if (r.chi2_dof > 400.0f)  { pqf |= nc4_out::PQF_HIGH_CHI2; q *= 0.50f; }
+                else if (r.chi2_dof > 150.0f) { q *= 0.80f; }
+                if (r.dfs < 1.2f || r.ak_alh < 0.25f) { pqf |= nc4_out::PQF_LOW_DFS; q *= 0.55f; }
+                if (z_agl <= 0.11f || z_agl >= 12.4f) { pqf |= nc4_out::PQF_BOUND_CLIPPED; q *= 0.65f; }
+                if (sl.glint_risk[i]) { pqf |= nc4_out::PQF_SUNGLINT_RISK; q *= 0.70f; }
+                if (oidx.pure_l1b)    { pqf |= nc4_out::PQF_PURE_L1B_SCREEN; }
+                if constexpr (USE_VEC3) { pqf |= nc4_out::PQF_VECTOR_RT; }
+                r.qa_val = q; r.pqf = pqf;
+                nc_recs.push_back(r);
             }
         }
         done_px += (uint32_t)Pn;
@@ -2196,30 +2462,38 @@ void run_orbit_hdf5_engine(
     prod.join();
 
     double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
-    ohdr.elapsed_gpu_sec = (float)gpu_sec;
-    ohdr.elapsed_wall_sec = (float)wall_sec;
-    ohdr.throughput_gpu_px_s = (float)((double)P_total / std::max(1e-9, gpu_sec));
-    fseek(fout, 0, SEEK_SET);
-    fwrite(&ohdr, sizeof(OrbitOutHeader), 1, fout);
+    if (fout) {
+        ohdr.P_total = done_px;
+        ohdr.elapsed_gpu_sec = (float)gpu_sec;
+        ohdr.elapsed_wall_sec = (float)wall_sec;
+        ohdr.throughput_gpu_px_s = (float)((double)done_px / std::max(1e-9, gpu_sec));
+        fseek(fout, 0, SEEK_SET);
+        fwrite(&ohdr, sizeof(OrbitOutHeader), 1, fout);
+    }
+    if (!nc_out_path.empty()) {
+        nc4_out::write_cf_netcdf4(nc_out_path, oidx.n_scan, oidx.n_gpx, nc_recs,
+                                  mode_name, USE_VEC3 ? 3 : 1, met_src, l1b_path, oidx.pure_l1b, gpu_sec, wall_sec, oidx.esd_au);
+    }
 
-    printf("[DISAMAR-ORBIT-GPU] mode=%s task=%s P=%u tile=%d max_iter=%d | GPU=%.3f s (%.2f ms/px = %.1f px/s) | total_wall=%.3f s (%.1f px/s, incl HDF5)\n",
-           mode_name, do_retrieve ? "retrieve" : "forward", P_total, P_TILE, max_iter,
-           gpu_sec, 1000.0*gpu_sec/P_total, P_total/gpu_sec, wall_sec, P_total/wall_sec);
+    printf("[DISAMAR-ORBIT-GPU] mode=%s stokes=%d task=%s P=%u tile=%d max_iter=%d met=%s pure_l1b=%d | GPU=%.3f s (%.2f ms/px = %.1f px/s) | total_wall=%.3f s (%.1f px/s, incl HDF5)\n",
+           mode_name, USE_VEC3 ? 3 : 1, do_retrieve ? "retrieve" : "forward", done_px, P_TILE, max_iter, met_src.c_str(), oidx.pure_l1b ? 1 : 0,
+           gpu_sec, 1000.0*gpu_sec/std::max(1u, done_px), done_px/std::max(1e-9, gpu_sec), wall_sec, done_px/std::max(1e-9, wall_sec));
 
     for (int s = 0; s < 2; ++s) {
         auto& sl = ring.slots[s];
-        cudaFreeHost(sl.sza); cudaFreeHost(sl.vza); cudaFreeHost(sl.raa); cudaFreeHost(sl.surf_p);
+        cudaFreeHost(sl.sza); cudaFreeHost(sl.vza); cudaFreeHost(sl.raa); cudaFreeHost(sl.surf_p); cudaFreeHost(sl.z_surf_in);
         cudaFreeHost(sl.aod_p); cudaFreeHost(sl.alb_p); cudaFreeHost(sl.lat); cudaFreeHost(sl.lon); cudaFreeHost(sl.op_alh);
-        cudaFreeHost(sl.scanline); cudaFreeHost(sl.gpx);
+        cudaFreeHost(sl.T_met); cudaFreeHost(sl.scanline); cudaFreeHost(sl.gpx); cudaFreeHost(sl.glint_risk);
         cudaFreeHost(sl.raw_rad); cudaFreeHost(sl.raw_ndb); cudaFreeHost(sl.raw_ql);
     }
     cudaFreeHost(h_xo); cudaFreeHost(h_zsurf); cudaFreeHost(h_chi2); cudaFreeHost(h_ic);
-    cudaFreeHost(h_Fout); cudaFreeHost(h_Yout);
+    cudaFreeHost(h_diag); cudaFreeHost(h_cov4); cudaFreeHost(h_Fout); cudaFreeHost(h_Yout);
     cublasDestroy(cublas);
     cudaFree(d_Clut); cudaFree(d_Wisrf); cudaFree(d_wlhr); cudaFree(d_wlnom); cudaFree(d_solnom); cudaFree(d_rring);
     cudaFree(d_rsig); cudaFree(d_rb2); cudaFree(d_ca0); cudaFree(d_ca1); cudaFree(d_ca2); cudaFree(d_wlwin);
-    cudaFree(d_sza); cudaFree(d_vza); cudaFree(d_raa); cudaFree(d_surfp); cudaFree(d_aodp); cudaFree(d_albp);
-    cudaFree(d_zsurf); cudaFree(d_gpx); cudaFree(d_rawrad); cudaFree(d_rawndb); cudaFree(d_rawql);
+    cudaFree(d_sza); cudaFree(d_vza); cudaFree(d_raa); cudaFree(d_surfp); cudaFree(d_zsurfin); cudaFree(d_Tmet);
+    cudaFree(d_aodp); cudaFree(d_albp); cudaFree(d_zsurf); cudaFree(d_gpx); cudaFree(d_diag); cudaFree(d_cov4);
+    cudaFree(d_rawrad); cudaFree(d_rawndb); cudaFree(d_rawql);
     cudaFree(d_sp); cudaFree(d_sT); cudaFree(d_sdz); cudaFree(d_sna); cudaFree(d_zl);
     cudaFree(d_y); cudaFree(d_se); cudaFree(d_xc); cudaFree(d_xt); cudaFree(d_xp); cudaFree(d_isa);
     cudaFree(d_cc); cudaFree(d_chi2); cudaFree(d_gam); cudaFree(d_af); cudaFree(d_ic); cudaFree(d_al); cudaFree(d_na);
@@ -2228,6 +2502,7 @@ void run_orbit_hdf5_engine(
     cudaFree(d_pb); cudaFree(d_mb); cudaFree(d_rb); cudaFree(d_drz); cudaFree(d_dra); cudaFree(d_drA);
     cudaFree(d_ta); cudaFree(d_sa); cudaFree(d_afa); cudaFree(d_wa); cudaFree(d_dwz); cudaFree(d_alba);
     cudaFree(d_tmsa); cudaFree(d_dtz); cudaFree(d_dta);
+    if (d_gsf) cudaFree(d_gsf);
     cudaFree(d_Botc); cudaFree(d_BotE); cudaFree(d_Topc); cudaFree(d_TopE);
     cudaFree(d_Raer); cudaFree(d_Taer); cudaFree(d_dRaer); cudaFree(d_dTaer);
     cudaFree(d_rm); cudaFree(d_drzm); cudaFree(d_dram); cudaFree(d_drA_a); cudaFree(d_Ra); cudaFree(d_Ka);
@@ -2236,36 +2511,46 @@ void run_orbit_hdf5_engine(
 #endif // HAVE_HDF5
 
 int main(int argc, char** argv) {
-    std::string in_path, l1b_path, l2_path, lut_path, out_path, mode = "warp6", task = "retrieve";
-    int max_iter = 6, tile = 256, max_pixels = 0;
-    bool write_spectra = true, fit_ring = false, fit_shift = true, use_au_scale = true;
-    float cli_tlow = -1.0f, cli_thigh = -1.0f, qa_min = 0.5f;
+    std::string in_path, l1b_path, l2_path, cloud_path, met_path, lut_path, out_path, nc_out_path, mode = "warp6", task = "retrieve";
+    int max_iter = 6, tile = 256, max_pixels = 0, stokes_dim = 1;
+    bool write_spectra = true, fit_ring = false, fit_shift = true, use_au_scale = true, use_per_px_met = true, test_vector = false;
+    float cli_tlow = -1.0f, cli_thigh = -1.0f, qa_min = 0.5f, cloud_refl_max = 0.44f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if      (a == "--in"  && i+1 < argc) in_path  = argv[++i];
         else if (a == "--l1b" && i+1 < argc) l1b_path = argv[++i];
         else if (a == "--l2"  && i+1 < argc) l2_path  = argv[++i];
+        else if (a == "--cloud" && i+1 < argc) cloud_path = argv[++i];
+        else if (a == "--met" && i+1 < argc) met_path = argv[++i];
         else if (a == "--lut" && i+1 < argc) lut_path = argv[++i];
         else if (a == "--out" && i+1 < argc) out_path = argv[++i];
+        else if (a == "--nc-out" && i+1 < argc) nc_out_path = argv[++i];
         else if (a == "--mode" && i+1 < argc) mode = argv[++i];
+        else if (a == "--stokes" && i+1 < argc) stokes_dim = atoi(argv[++i]);
+        else if (a == "--test-vector") test_vector = true;
         else if (a == "--task" && i+1 < argc) task = argv[++i];
         else if (a == "--max-iter" && i+1 < argc) max_iter = atoi(argv[++i]);
         else if (a == "--tile" && i+1 < argc) tile = atoi(argv[++i]);
         else if (a == "--max-pixels" && i+1 < argc) max_pixels = atoi(argv[++i]);
         else if (a == "--qa-min" && i+1 < argc) qa_min = (float)atof(argv[++i]);
+        else if (a == "--cloud-refl-max" && i+1 < argc) cloud_refl_max = (float)atof(argv[++i]);
         else if (a == "--write-spectra" && i+1 < argc) write_spectra = (atoi(argv[++i]) != 0);
         else if (a == "--fit-ring" && i+1 < argc) fit_ring = (atoi(argv[++i]) != 0);
         else if (a == "--fit-shift" && i+1 < argc) fit_shift = (atoi(argv[++i]) != 0);
         else if (a == "--au-scale" && i+1 < argc) use_au_scale = (atoi(argv[++i]) != 0);
+        else if (a == "--use-met" && i+1 < argc) use_per_px_met = (atoi(argv[++i]) != 0);
         else if (a == "--thresh-low" && i+1 < argc) cli_tlow = (float)atof(argv[++i]);
         else if (a == "--thresh-high" && i+1 < argc) cli_thigh = (float)atof(argv[++i]);
         else if (a == "--help" || a == "-h") {
             printf("Usage:\n"
-                   "  Native S5P Orbit HDF5 mode (zero Python, GPU atmo + GPU resampling, double-buffered):\n"
-                   "    disamar-swath-gpu --l1b <RA_BD6.nc> --l2 <AER_LH.nc> [--lut <o2a_static_bundle.bin>] --out <out.orbitout>\n"
-                   "                      [--mode warp6|balanced8|gold10] [--task retrieve|forward] [--tile 256] [--qa-min 0.5] [--max-pixels 0]\n"
-                   "                      [--max-iter 6] [--write-spectra 0] [--fit-shift 1] [--fit-ring 0] [--au-scale 1]\n"
+                   "  Native S5P Orbit HDF5 mode (paired L1B+L2 OR pure-L1B standalone!):\n"
+                   "    disamar-swath-gpu --l1b <RA_BD6.nc> [--l2 <AER_LH.nc>] [--cloud <CLOUD.nc>] [--met <orbit.metbin>]\n"
+                   "                      [--lut <o2a_static_bundle.bin>] [--out <out.orbitout>] [--nc-out <out.nc>]\n"
+                   "                      [--mode warp6|balanced8|gold10] [--stokes 1|3] [--task retrieve|forward] [--tile 256]\n"
+                   "                      [--qa-min 0.5] [--cloud-refl-max 0.44] [--max-pixels 0] [--max-iter 6]\n"
+                   "                      [--write-spectra 0] [--fit-shift 1] [--fit-ring 0] [--au-scale 1] [--use-met 1]\n"
+                   "                      [--test-vector]\n"
                    "  Packed .swath mode:\n"
                    "    disamar-swath-gpu --in <in.swath> --out <out.swathout> [--mode ...] [--tile 128]\n");
             return 0;
@@ -2276,6 +2561,27 @@ int main(int argc, char** argv) {
     for (int l = 0; l < 34; ++l) hg_chi[l] = (float)pow((double)AER_G, (double)l);
     CUDA_CHECK(cudaMemcpyToSymbol(c_hg_chi, hg_chi, sizeof(hg_chi)));
 
+    if (test_vector) {
+        float *d_iqu = nullptr, h_iqu[9] = {0};
+        CUDA_CHECK(cudaMalloc(&d_iqu, 9 * sizeof(float)));
+        k_test_cds_vec3<<<3, 128>>>(d_iqu);
+        CUDA_CHECK(cudaMemcpy(h_iqu, d_iqu, 9 * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_iqu));
+        const float ref_I[3] = {0.19252f, 0.22598f, 0.31320f};
+        const float ref_Q[3] = {-0.11392f, 0.06887f, 0.00677f};
+        const float phis[3]  = {0.0f, 90.0f, 180.0f};
+        printf("[VEC3-TEST] Coulson-Dave-Sekera (1960) Pure Rayleigh Benchmark (tau=1.0, rho=0, mu0=0.6, muv=0.8):\n");
+        for (int k = 0; k < 3; ++k) {
+            float ph = phis[k] * DEG2RAD;
+            float I = h_iqu[0] + 2.0f*(h_iqu[3]*cosf(ph) + h_iqu[6]*cosf(2.0f*ph));
+            float Q = h_iqu[1] + 2.0f*(h_iqu[4]*cosf(ph) + h_iqu[7]*cosf(2.0f*ph));
+            float U = 2.0f*(h_iqu[5]*sinf(ph) + h_iqu[8]*sinf(2.0f*ph));
+            printf("  phi=%5.1f deg | GPU I_CDS=%.5f (ref %.5f, diff %+.5f) | Q_CDS=%+.5f (ref %+.5f) | U_CDS=%+.5f\n",
+                   phis[k], 0.6f*I, ref_I[k], 0.6f*I - ref_I[k], 0.6f*Q, ref_Q[k], 0.6f*U);
+        }
+        return 0;
+    }
+
     bool do_retrieve = (task != "forward");
 
     if (!l1b_path.empty()) {
@@ -2283,11 +2589,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: binary built without libhdf5 support (rebuild via build.sh with hdf5.h installed)\n");
         return 1;
 #else
-        if (l2_path.empty() || out_path.empty()) {
-            fprintf(stderr, "Error: --l2 and --out are required with --l1b\n"); return 1;
+        if (out_path.empty() && nc_out_path.empty()) {
+            fprintf(stderr, "Error: at least one of --out or --nc-out is required with --l1b\n"); return 1;
         }
         if (lut_path.empty()) {
-            // Default to cache/o2a_static_bundle.bin relative to CWD or binary directory
             std::string exe_dir = ".";
             std::string av0(argv[0]);
             size_t sl = av0.find_last_of("/\\");
@@ -2303,21 +2608,27 @@ int main(int argc, char** argv) {
                 if (tf) { fclose(tf); lut_path = c; break; }
             }
         }
-        FILE* fout = fopen(out_path.c_str(), "wb");
-        if (!fout) { perror("fopen --out"); return 1; }
-        if (mode == "warp6") {
+        FILE* fout = nullptr;
+        if (!out_path.empty()) {
+            fout = fopen(out_path.c_str(), "wb");
+            if (!fout) { perror("fopen --out"); return 1; }
+        }
+        if (stokes_dim == 3) {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, lut_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, tl, th, 0, "warp6");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
+        } else if (mode == "warp6") {
+            float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
         } else if (mode == "balanced8") {
             float tl = (cli_tlow > 0) ? cli_tlow : 2.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 5.0e-4f;
-            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, lut_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, tl, th, 1, "balanced8");
+            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
         } else if (mode == "gold10") {
             float tl = (cli_tlow > 0) ? cli_tlow : 1.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 3.0e-4f;
-            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, lut_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, tl, th, 2, "gold10");
+            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
         } else {
-            fprintf(stderr, "Unknown --mode '%s'\n", mode.c_str()); fclose(fout); return 1;
+            fprintf(stderr, "Unknown --mode '%s'\n", mode.c_str()); if (fout) fclose(fout); return 1;
         }
-        fclose(fout);
+        if (fout) fclose(fout);
         return 0;
 #endif
     }

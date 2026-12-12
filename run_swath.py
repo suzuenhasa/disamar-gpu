@@ -436,7 +436,13 @@ def main():
     ap.add_argument("--data-dir", default=None, help="Path to reference/L1B data dir (default: ../data)")
     ap.add_argument("--cache", default=None, help="Directory with l1b_cache.npz + manifest.json (default: <data-dir>/tropomi_l1b/orbit39588_sample)")
     ap.add_argument("--l1b", default=None, help="Real S5P L1B RA_BD6.nc granule (overrides --cache)")
-    ap.add_argument("--l2", default=None, help="Matching S5P L2 AER_LH.nc granule (required with --l1b)")
+    ap.add_argument("--l2", default=None, help="Optional matching S5P L2 AER_LH.nc granule (omit for pure-L1B standalone mode)")
+    ap.add_argument("--cloud", default=None, help="Optional S5P L2 CLOUD.nc granule for pure-L1B cloud screening")
+    ap.add_argument("--met", default=None, help="Optional synoptic ECMWF/ERA5 .metbin file (from fetch_met.py)")
+    ap.add_argument("--nc-out", default=None, help="Optional CF-1.8 NetCDF4 L2 output path (e.g. out/orbit_l2.nc)")
+    ap.add_argument("--stokes", type=int, choices=[1, 3], default=1, help="Stokes dimension: 1=scalar, 3=polarized [I,Q,U] vector RT")
+    ap.add_argument("--cloud-refl-max", type=float, default=0.44, help="Pure-L1B continuum reflectance cloud threshold")
+    ap.add_argument("--no-met", action="store_true", help="Disable per-pixel AFGL/ECMWF meteorology (use static US76)")
     ap.add_argument("--n", type=int, default=0, help="Max pixels to extract from NetCDF (0 = ALL valid pixels)")
     ap.add_argument("--qa-min", type=float, default=0.5, help="Min L2 qa_value when reading NetCDF")
     ap.add_argument("--tile-repeat", type=int, default=1, help="Repeat cached pixels K times for throughput stress-test")
@@ -462,34 +468,49 @@ def main():
 
     os.makedirs(out_dir, exist_ok=True)
     if args.l1b:
-        if not args.l2:
-            ap.error("--l2 <AER_LH.nc> is required when using --l1b")
         # Direct native C++/CUDA+libhdf5 double-buffered streaming path (zero h5py, zero temp .swath!)
         lut_bin = os.path.join(swath_dir, "cache", "o2a_static_bundle.bin")
         orbit_out = os.path.join(out_dir, "orbit_output.orbitout")
         cmd = [
-            bin_path, "--l1b", args.l1b, "--l2", args.l2, "--lut", lut_bin, "--out", orbit_out,
-            "--mode", args.mode, "--task", args.task,
+            bin_path, "--l1b", args.l1b, "--lut", lut_bin, "--out", orbit_out,
+            "--mode", args.mode, "--stokes", str(args.stokes), "--task", args.task,
             "--max-iter", str(args.max_iter), "--tile", str(args.tile),
-            "--qa-min", str(args.qa_min), "--max-pixels", str(args.n),
+            "--qa-min", str(args.qa_min), "--cloud-refl-max", str(args.cloud_refl_max),
+            "--max-pixels", str(args.n),
             "--write-spectra", "0" if args.no_spectra else "1",
             "--fit-ring", "1" if args.fit_ring else "0",
             "--fit-shift", "0" if args.no_shift else "1",
             "--au-scale", "0" if args.no_au_scale else "1",
+            "--use-met", "0" if args.no_met else "1",
         ]
+        if args.l2:
+            cmd += ["--l2", args.l2]
+        if args.cloud:
+            cmd += ["--cloud", args.cloud]
+        if args.met:
+            cmd += ["--met", args.met]
+        if args.nc_out:
+            cmd += ["--nc-out", args.nc_out]
         subprocess.check_call(cmd)
         if args.task == "retrieve":
             import plot_orbit
             out = plot_orbit.read_orbit_output(orbit_out)
             op, gp = out["op_alh_km"], out["gpu_alh_amsl_km"]
-            err = gp - op
-            corr = float(np.corrcoef(op, gp)[0, 1]) if out["P"] > 1 else 1.0
-            print(f"[eval] P={out['P']:,} | med |ALH_gpu - ALH_op| = {np.median(np.abs(err)):.3f} km | bias = {np.median(err):+.3f} km | r = {corr:.4f} | med_chi2 = {np.median(out['chi2_dof']):.1f} | avg_iter = {out['n_iter'].mean():.2f}")
+            valid_op = np.isfinite(op) & (op > -10.0) & (op < 100.0)
+            if valid_op.sum() > 1:
+                err = gp[valid_op] - op[valid_op]
+                corr = float(np.corrcoef(op[valid_op], gp[valid_op])[0, 1])
+                print(f"[eval] P={out['P']:,} | med |ALH_gpu - ALH_op| = {np.median(np.abs(err)):.3f} km | bias = {np.median(err):+.3f} km | r = {corr:.4f} | med_chi2 = {np.median(out['chi2_dof']):.1f} | avg_iter = {out['n_iter'].mean():.2f}")
+            else:
+                print(f"[eval] Pure-L1B P={out['P']:,} | med ALH={np.median(gp):.2f} km | med AOD={np.median(out['gpu_aod']):.2f} | med_chi2={np.median(out['chi2_dof']):.1f}")
             npz_path = os.path.join(out_dir, "alh_orbit_results.npz")
             np.savez_compressed(npz_path, **{k: v for k, v in out.items() if isinstance(v, np.ndarray)})
-            png_path = os.path.join(out_dir, f"alh_orbit_{args.mode}.png")
-            plot_orbit.render_orbit_png(out, png_path, f"Source: Real S5P NetCDF ({os.path.basename(args.l1b)})")
-            print(f"[save] wrote {npz_path} & {png_path}")
+            if valid_op.sum() > 10:
+                png_path = os.path.join(out_dir, f"alh_orbit_{args.mode}.png")
+                plot_orbit.render_orbit_png(out, png_path, f"Source: Real S5P NetCDF ({os.path.basename(args.l1b)})")
+                print(f"[save] wrote {npz_path} & {png_path}")
+            else:
+                print(f"[save] wrote {npz_path}")
         return
 
     lut = ensure_static_lut(swath_dir, data_dir)

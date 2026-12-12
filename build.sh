@@ -39,7 +39,7 @@ done
 
 if [[ -n "${HDF5_INC}" && -n "${HDF5_LIB}" ]]; then
   echo "[build] libhdf5 detected: inc=${HDF5_INC} lib=${HDF5_LIB}"
-  HDF5_FLAGS=(-DHAVE_HDF5 "-I${HDF5_INC}" "-L${HDF5_LIB}" "-Xlinker" "-rpath,${HDF5_LIB}" -lhdf5)
+  HDF5_FLAGS=(-DHAVE_HDF5 "-I${HDF5_INC}" "-L${HDF5_LIB}" "-Xlinker" "-rpath,${HDF5_LIB}" -lhdf5_hl -lhdf5)
 else
   echo "[build] WARNING: libhdf5 not found; building without native --l1b/--l2 HDF5 streaming"
 fi
