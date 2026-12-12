@@ -1,0 +1,11 @@
+bin/
+out/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.orbitout
+*.swath
+*.nc
+*.h5
+cache/ne_110m_*.geojson
