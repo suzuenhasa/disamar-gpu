@@ -553,29 +553,44 @@ inline void producer_stream_l1b(
     hid_t d5_rad = -1, d5_ndb = -1, d5_ql = -1, sp5_rad = -1, sp5_ndb = -1, sp5_ql = -1, msp5 = -1;
     std::vector<float> b5_rad, b5_ndb;
     std::vector<uint8_t> b5_ql;
-    int loaded_sc5 = -1, ncw5 = (b5 && b5->has_b5) ? b5->n_ch_win : 0;
+    int loaded_sc5 = -1, ncw5 = (b5 && b5->has_b5) ? b5->n_ch_win : 0, ns_spec5 = 0;
+    double ndb5_sf = 1.0, ndb5_ao = 0.0;
+    bool has_ndb5_sf = false, has_ndb5_ao = false;
+    FastChunkSpec spc5_rad, spc5_ndb, spc5_ql;
+    bool use_fast_chunk5 = false;
     if (f5 >= 0 && b5 && b5->has_b5) {
         d5_rad = H5Dopen2(f5, "/BAND5_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", H5P_DEFAULT);
         d5_ndb = H5Dopen2(f5, "/BAND5_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance_noise", H5P_DEFAULT);
         d5_ql  = H5Dopen2(f5, "/BAND5_RADIANCE/STANDARD_MODE/OBSERVATIONS/quality_level", H5P_DEFAULT);
+        has_ndb5_sf = read_attr_double(d5_ndb, "scale_factor", ndb5_sf);
+        has_ndb5_ao = read_attr_double(d5_ndb, "add_offset", ndb5_ao);
         sp5_rad = H5Dget_space(d5_rad); sp5_ndb = H5Dget_space(d5_ndb); sp5_ql = H5Dget_space(d5_ql);
+        hsize_t r5dims[4] = {0, 0, 0, 0};
+        H5Sget_simple_extent_dims(sp5_rad, r5dims, nullptr);
+        ns_spec5 = (int)r5dims[3];
+        spc5_rad = inspect_fast_chunk(d5_rad, b5->n_gpx, ns_spec5, 4, H5T_FLOAT);
+        spc5_ndb = inspect_fast_chunk(d5_ndb, b5->n_gpx, ns_spec5, 1, H5T_INTEGER);
+        spc5_ql  = inspect_fast_chunk(d5_ql,  b5->n_gpx, ns_spec5, 1, H5T_INTEGER);
+        use_fast_chunk5 = spc5_rad.ok && spc5_ndb.ok && spc5_ql.ok && (getenv("DISABLE_FAST_CHUNK") == nullptr);
         hsize_t md5[2] = {(hsize_t)b5->n_gpx, (hsize_t)ncw5};
         msp5 = H5Screate_simple(2, md5, nullptr);
         b5_rad.resize((size_t)b5->n_gpx * ncw5);
         b5_ndb.resize((size_t)b5->n_gpx * ncw5);
         b5_ql.resize((size_t)b5->n_gpx * ncw5);
     }
-    auto ensure_scan5 = [&](int sc) {
-        if (f5 < 0 || sc == loaded_sc5) return;
+    auto read_single_fallback5 = [&](int sc, float* dst_r, float* dst_n, uint8_t* dst_q) {
         hsize_t st[4] = {0, (hsize_t)sc, 0, (hsize_t)b5->ch0};
         hsize_t ct[4] = {1, 1, (hsize_t)b5->n_gpx, (hsize_t)ncw5};
         H5Sselect_hyperslab(sp5_rad, H5S_SELECT_SET, st, nullptr, ct, nullptr);
         H5Sselect_hyperslab(sp5_ndb, H5S_SELECT_SET, st, nullptr, ct, nullptr);
         H5Sselect_hyperslab(sp5_ql,  H5S_SELECT_SET, st, nullptr, ct, nullptr);
-        H5Dread(d5_rad, H5T_NATIVE_FLOAT, msp5, sp5_rad, H5P_DEFAULT, b5_rad.data());
-        H5Dread(d5_ndb, H5T_NATIVE_FLOAT, msp5, sp5_ndb, H5P_DEFAULT, b5_ndb.data());
-        H5Dread(d5_ql,  H5T_NATIVE_UINT8, msp5, sp5_ql,  H5P_DEFAULT, b5_ql.data());
-        loaded_sc5 = sc;
+        H5Dread(d5_rad, H5T_NATIVE_FLOAT, msp5, sp5_rad, H5P_DEFAULT, dst_r);
+        H5Dread(d5_ndb, H5T_NATIVE_FLOAT, msp5, sp5_ndb, H5P_DEFAULT, dst_n);
+        if (has_ndb5_sf || has_ndb5_ao) {
+            size_t tot = (size_t)b5->n_gpx * ncw5;
+            for (size_t i = 0; i < tot; ++i) dst_n[i] = (float)(dst_n[i] * ndb5_sf + ndb5_ao);
+        }
+        H5Dread(d5_ql,  H5T_NATIVE_UINT8, msp5, sp5_ql,  H5P_DEFAULT, dst_q);
     };
     double ndb_sf = 1.0, ndb_ao = 0.0;
     bool has_ndb_sf = read_attr_double(d_ndb, "scale_factor", ndb_sf);
@@ -605,6 +620,9 @@ inline void producer_stream_l1b(
     std::vector<float>   batch_rad((size_t)BATCH_SC * ng * ncw);
     std::vector<float>   batch_ndb((size_t)BATCH_SC * ng * ncw);
     std::vector<uint8_t> batch_ql ((size_t)BATCH_SC * ng * ncw);
+    std::vector<float>   batch5_rad(use_fast_chunk5 ? (size_t)BATCH_SC * b5->n_gpx * ncw5 : 0);
+    std::vector<float>   batch5_ndb(use_fast_chunk5 ? (size_t)BATCH_SC * b5->n_gpx * ncw5 : 0);
+    std::vector<uint8_t> batch5_ql (use_fast_chunk5 ? (size_t)BATCH_SC * b5->n_gpx * ncw5 : 0);
     int batch_sc_ids[BATCH_SC];
     for (int i = 0; i < BATCH_SC; ++i) batch_sc_ids[i] = -1;
     int batch_n = 0;
@@ -616,6 +634,9 @@ inline void producer_stream_l1b(
         uint32_t fm_rad = 0, fm_ndb = 0, fm_ql = 0;
         std::vector<uint8_t> z_rad, z_ndb, z_ql;
         bool ok = false;
+        uint32_t fm5_rad = 0, fm5_ndb = 0, fm5_ql = 0;
+        std::vector<uint8_t> z5_rad, z5_ndb, z5_ql;
+        bool ok5 = false;
     };
     std::vector<RawChunkJob> jobs(BATCH_SC);
 
@@ -630,6 +651,9 @@ inline void producer_stream_l1b(
     const float*   cur_rad = blk_rad.data();
     const float*   cur_ndb = blk_ndb.data();
     const uint8_t* cur_ql  = blk_ql.data();
+    const float*   cur5_rad = b5_rad.data();
+    const float*   cur5_ndb = b5_ndb.data();
+    const uint8_t* cur5_ql  = b5_ql.data();
 
     auto read_single_fallback = [&](int sc, float* dst_r, float* dst_n, uint8_t* dst_q) {
         hsize_t start[4] = {0, (hsize_t)sc, 0, (hsize_t)ch0};
@@ -655,6 +679,7 @@ inline void producer_stream_l1b(
             RawChunkJob& jb = jobs[cnt];
             jb.sc = sc;
             jb.ok = false;
+            jb.ok5 = false;
             hsize_t off[4] = {0, (hsize_t)sc, 0, 0};
             hsize_t sz_r = 0, sz_n = 0, sz_q = 0;
             if (H5Dget_chunk_storage_size(d_rad, off, &sz_r) >= 0 && sz_r > 0 &&
@@ -671,12 +696,29 @@ inline void producer_stream_l1b(
                     jb.ok = true;
                 }
             }
+            if (use_fast_chunk5) {
+                hsize_t s5r = 0, s5n = 0, s5q = 0;
+                if (H5Dget_chunk_storage_size(d5_rad, off, &s5r) >= 0 && s5r > 0 &&
+                    H5Dget_chunk_storage_size(d5_ndb, off, &s5n) >= 0 && s5n > 0 &&
+                    H5Dget_chunk_storage_size(d5_ql,  off, &s5q) >= 0 && s5q > 0)
+                {
+                    jb.z5_rad.resize((size_t)s5r);
+                    jb.z5_ndb.resize((size_t)s5n);
+                    jb.z5_ql.resize ((size_t)s5q);
+                    if (H5Dread_chunk(d5_rad, H5P_DEFAULT, off, &jb.fm5_rad, jb.z5_rad.data()) >= 0 &&
+                        H5Dread_chunk(d5_ndb, H5P_DEFAULT, off, &jb.fm5_ndb, jb.z5_ndb.data()) >= 0 &&
+                        H5Dread_chunk(d5_ql,  H5P_DEFAULT, off, &jb.fm5_ql,  jb.z5_ql.data())  >= 0)
+                    {
+                        jb.ok5 = true;
+                    }
+                }
+            }
             ++cnt;
         }
         batch_n = cnt;
         uniq_cursor += (size_t)cnt;
 
-        // Parallel zlib decompression + window slicing across CPU threads!
+        // Parallel zlib decompression + window slicing across CPU threads (both Band-6 & Band-5)!
         int nt = std::min(n_zthreads, cnt);
         std::vector<std::thread> workers;
         workers.reserve(nt);
@@ -685,32 +727,65 @@ inline void producer_stream_l1b(
                 std::vector<uint8_t> raw_r(spc_rad.raw_uncomp_bytes);
                 std::vector<uint8_t> raw_n(spc_ndb.raw_uncomp_bytes);
                 std::vector<uint8_t> raw_q(spc_ql.raw_uncomp_bytes);
+                std::vector<uint8_t> raw5_r(use_fast_chunk5 ? spc5_rad.raw_uncomp_bytes : 0);
+                std::vector<uint8_t> raw5_n(use_fast_chunk5 ? spc5_ndb.raw_uncomp_bytes : 0);
+                std::vector<uint8_t> raw5_q(use_fast_chunk5 ? spc5_ql.raw_uncomp_bytes  : 0);
                 std::vector<uint8_t> scratch;
                 for (int k = t; k < cnt; k += nt) {
                     RawChunkJob& jb = jobs[k];
-                    if (!jb.ok) continue;
-                    bool ok_r = decompress_chunk_pipeline(spc_rad, jb.fm_rad, jb.z_rad.data(), jb.z_rad.size(), raw_r.data(), scratch);
-                    bool ok_n = decompress_chunk_pipeline(spc_ndb, jb.fm_ndb, jb.z_ndb.data(), jb.z_ndb.size(), raw_n.data(), scratch);
-                    bool ok_q = decompress_chunk_pipeline(spc_ql,  jb.fm_ql,  jb.z_ql.data(),  jb.z_ql.size(),  raw_q.data(), scratch);
-                    if (!ok_r || !ok_n || !ok_q) { jb.ok = false; continue; }
-
-                    const float*   src_r = reinterpret_cast<const float*>(raw_r.data());
-                    const int8_t*  src_n = reinterpret_cast<const int8_t*>(raw_n.data());
-                    const uint8_t* src_q = raw_q.data();
-                    float*   dst_r = batch_rad.data() + (size_t)k * ng * ncw;
-                    float*   dst_n = batch_ndb.data() + (size_t)k * ng * ncw;
-                    uint8_t* dst_q = batch_ql.data()  + (size_t)k * ng * ncw;
-                    for (int g = 0; g < ng; ++g) {
-                        size_t sbase = (size_t)g * ns_spec + ch0;
-                        size_t dbase = (size_t)g * ncw;
-                        memcpy(dst_r + dbase, src_r + sbase, (size_t)ncw * sizeof(float));
-                        memcpy(dst_q + dbase, src_q + sbase, (size_t)ncw * sizeof(uint8_t));
-                        if (has_ndb_sf || has_ndb_ao) {
-                            for (int c = 0; c < ncw; ++c)
-                                dst_n[dbase + c] = (float)((double)src_n[sbase + c] * ndb_sf + ndb_ao);
-                        } else {
-                            for (int c = 0; c < ncw; ++c)
-                                dst_n[dbase + c] = (float)src_n[sbase + c];
+                    if (jb.ok) {
+                        bool ok_r = decompress_chunk_pipeline(spc_rad, jb.fm_rad, jb.z_rad.data(), jb.z_rad.size(), raw_r.data(), scratch);
+                        bool ok_n = decompress_chunk_pipeline(spc_ndb, jb.fm_ndb, jb.z_ndb.data(), jb.z_ndb.size(), raw_n.data(), scratch);
+                        bool ok_q = decompress_chunk_pipeline(spc_ql,  jb.fm_ql,  jb.z_ql.data(),  jb.z_ql.size(),  raw_q.data(), scratch);
+                        if (!ok_r || !ok_n || !ok_q) { jb.ok = false; }
+                        else {
+                            const float*   src_r = reinterpret_cast<const float*>(raw_r.data());
+                            const int8_t*  src_n = reinterpret_cast<const int8_t*>(raw_n.data());
+                            const uint8_t* src_q = raw_q.data();
+                            float*   dst_r = batch_rad.data() + (size_t)k * ng * ncw;
+                            float*   dst_n = batch_ndb.data() + (size_t)k * ng * ncw;
+                            uint8_t* dst_q = batch_ql.data()  + (size_t)k * ng * ncw;
+                            for (int g = 0; g < ng; ++g) {
+                                size_t sbase = (size_t)g * ns_spec + ch0;
+                                size_t dbase = (size_t)g * ncw;
+                                memcpy(dst_r + dbase, src_r + sbase, (size_t)ncw * sizeof(float));
+                                memcpy(dst_q + dbase, src_q + sbase, (size_t)ncw * sizeof(uint8_t));
+                                if (has_ndb_sf || has_ndb_ao) {
+                                    for (int c = 0; c < ncw; ++c)
+                                        dst_n[dbase + c] = (float)((double)src_n[sbase + c] * ndb_sf + ndb_ao);
+                                } else {
+                                    for (int c = 0; c < ncw; ++c)
+                                        dst_n[dbase + c] = (float)src_n[sbase + c];
+                                }
+                            }
+                        }
+                    }
+                    if (use_fast_chunk5 && jb.ok5) {
+                        bool ok_r = decompress_chunk_pipeline(spc5_rad, jb.fm5_rad, jb.z5_rad.data(), jb.z5_rad.size(), raw5_r.data(), scratch);
+                        bool ok_n = decompress_chunk_pipeline(spc5_ndb, jb.fm5_ndb, jb.z5_ndb.data(), jb.z5_ndb.size(), raw5_n.data(), scratch);
+                        bool ok_q = decompress_chunk_pipeline(spc5_ql,  jb.fm5_ql,  jb.z5_ql.data(),  jb.z5_ql.size(),  raw5_q.data(), scratch);
+                        if (!ok_r || !ok_n || !ok_q) { jb.ok5 = false; }
+                        else {
+                            const float*   src_r = reinterpret_cast<const float*>(raw5_r.data());
+                            const int8_t*  src_n = reinterpret_cast<const int8_t*>(raw5_n.data());
+                            const uint8_t* src_q = raw5_q.data();
+                            const int ng5 = b5->n_gpx, ch05 = b5->ch0;
+                            float*   dst_r = batch5_rad.data() + (size_t)k * ng5 * ncw5;
+                            float*   dst_n = batch5_ndb.data() + (size_t)k * ng5 * ncw5;
+                            uint8_t* dst_q = batch5_ql.data()  + (size_t)k * ng5 * ncw5;
+                            for (int g = 0; g < ng5; ++g) {
+                                size_t sbase = (size_t)g * ns_spec5 + ch05;
+                                size_t dbase = (size_t)g * ncw5;
+                                memcpy(dst_r + dbase, src_r + sbase, (size_t)ncw5 * sizeof(float));
+                                memcpy(dst_q + dbase, src_q + sbase, (size_t)ncw5 * sizeof(uint8_t));
+                                if (has_ndb5_sf || has_ndb5_ao) {
+                                    for (int c = 0; c < ncw5; ++c)
+                                        dst_n[dbase + c] = (float)((double)src_n[sbase + c] * ndb5_sf + ndb5_ao);
+                                } else {
+                                    for (int c = 0; c < ncw5; ++c)
+                                        dst_n[dbase + c] = (float)src_n[sbase + c];
+                                }
+                            }
                         }
                     }
                 }
@@ -725,6 +800,12 @@ inline void producer_stream_l1b(
                     batch_rad.data() + (size_t)k * ng * ncw,
                     batch_ndb.data() + (size_t)k * ng * ncw,
                     batch_ql.data()  + (size_t)k * ng * ncw);
+            }
+            if (use_fast_chunk5 && !jobs[k].ok5) {
+                read_single_fallback5(jobs[k].sc,
+                    batch5_rad.data() + (size_t)k * b5->n_gpx * ncw5,
+                    batch5_ndb.data() + (size_t)k * b5->n_gpx * ncw5,
+                    batch5_ql.data()  + (size_t)k * b5->n_gpx * ncw5);
             }
         }
     };
@@ -745,6 +826,13 @@ inline void producer_stream_l1b(
                 cur_rad = batch_rad.data() + boff;
                 cur_ndb = batch_ndb.data() + boff;
                 cur_ql  = batch_ql.data()  + boff;
+                if (use_fast_chunk5) {
+                    size_t b5off = (size_t)batch_pos * b5->n_gpx * ncw5;
+                    cur5_rad = batch5_rad.data() + b5off;
+                    cur5_ndb = batch5_ndb.data() + b5off;
+                    cur5_ql  = batch5_ql.data()  + b5off;
+                    loaded_sc5 = sc;
+                }
                 loaded_sc = sc;
                 return;
             }
@@ -754,6 +842,14 @@ inline void producer_stream_l1b(
         cur_ndb = blk_ndb.data();
         cur_ql  = blk_ql.data();
         loaded_sc = sc;
+    };
+    auto ensure_scan5 = [&](int sc) {
+        if (f5 < 0 || sc == loaded_sc5) return;
+        read_single_fallback5(sc, b5_rad.data(), b5_ndb.data(), b5_ql.data());
+        cur5_rad = b5_rad.data();
+        cur5_ndb = b5_ndb.data();
+        cur5_ql  = b5_ql.data();
+        loaded_sc5 = sc;
     };
 
     int w = 0;
@@ -847,9 +943,9 @@ inline void producer_stream_l1b(
             if (f5 >= 0 && sl.raw_rad_b5) {
                 ensure_scan5(pm.scanline);
                 size_t s5 = (size_t)pm.gpx * ncw5, d5 = (size_t)filled * ncw5;
-                memcpy(sl.raw_rad_b5 + d5, b5_rad.data() + s5, (size_t)ncw5 * sizeof(float));
-                memcpy(sl.raw_ndb_b5 + d5, b5_ndb.data() + s5, (size_t)ncw5 * sizeof(float));
-                memcpy(sl.raw_ql_b5  + d5, b5_ql.data()  + s5, (size_t)ncw5 * sizeof(uint8_t));
+                memcpy(sl.raw_rad_b5 + d5, cur5_rad + s5, (size_t)ncw5 * sizeof(float));
+                memcpy(sl.raw_ndb_b5 + d5, cur5_ndb + s5, (size_t)ncw5 * sizeof(float));
+                memcpy(sl.raw_ql_b5  + d5, cur5_ql  + s5, (size_t)ncw5 * sizeof(uint8_t));
             }
             ++filled;
         }

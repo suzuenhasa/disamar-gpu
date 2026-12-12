@@ -25,6 +25,7 @@ ROW_ISRF_MAGIC = 0x46525349
 HITRAN_PAR = "/home/suzunik/disamar-gpu/data/reference_data/cross_sections/o2a_hitran_07_hit08_tropomi.par"
 O2A_BUNDLE = "/home/suzunik/disamar-gpu/swath_v2/cache/o2a_static_bundle.bin"
 ESA_ISRF_NC = "/tmp/S5P_OPER_AUX_ISRF.nc"
+IR_UVN_NC = "/home/suzunik/disamar-gpu/data/orbits/S5P_OFFL_L1B_IR_UVN_20250603T091014_20250603T105144_39583_03_020101_20250603T123359.nc"
 OUT_O2B_BUNDLE = "/home/suzunik/disamar-gpu/swath_v2/cache/o2b_static_bundle.bin"
 OUT_B5_ISRF = "/home/suzunik/disamar-gpu/swath_v2/cache/band5_isrf_448.bin"
 
@@ -133,14 +134,15 @@ def build_o2b_bundle():
     lines = parse_hitran_o2b(HITRAN_PAR)
     z_ref, lnp_ref, T_ref = read_us76_from_o2a(O2A_BUNDLE)
 
-    # High-res O2-B grid: 685.50 .. 696.50 nm at 0.005 nm (N_hr = 2201)
-    N_hr = 2201
-    wl_hr = np.linspace(685.5, 696.5, N_hr, dtype=np.float64)
-    nu_hr = 1e7 / wl_hr  # vacuum cm^-1
+    # High-res O2-B grid: 684.00 .. 694.50 nm at 0.005 nm (N_hr = 2101) — full +/-1.5 nm ISRF wing margins!
+    N_hr = 2101
+    wl_hr = np.linspace(684.0, 694.5, N_hr, dtype=np.float64)
+    nu_hr = 1e7 / wl_hr  # vacuum cm^-1 (TROPOMI L1B wavelengths are vacuum)
 
-    # Nominal TROPOMI Band-5 grid: 686.0 .. 696.0 nm (91 channels, ~0.111 nm spacing)
-    N_nom = 91
-    wl_nom = np.linspace(686.0, 696.0, N_nom, dtype=np.float64)
+    # Textbook H2O-free TROPOMI Band-5 O2-B window: 685.5 .. 692.8 nm (61 channels)
+    # Preserves full O2-B R/P branches + blue/red continua while excluding 693.2–696.5 nm H2O lines & red-edge curvature!
+    N_nom = 61
+    wl_nom = np.linspace(685.5, 692.8, N_nom, dtype=np.float64)
 
     # Build 2D Legendre LUT on (ln P, ln T) with nc_p=16, nc_T=6 (K_lut = 96)
     P_min, P_max = 0.2, 1100.0
@@ -190,9 +192,40 @@ def build_o2b_bundle():
     cia_a1 = np.zeros(N_hr, dtype=np.float32)
     cia_a2 = np.zeros(N_hr, dtype=np.float32)
 
-    # Smooth blackbody solar irradiance at 686-696 nm [mol photons / (s m^2 nm)] matching TROPOMI Band-5 units
-    # Planck 5778 K scaled to TROPOMI Band-5 irradiance (~1.55e-4 mol/s/m^2/nm at 690 nm)
-    solar_hr = (1.55e-4 * (690.0 / wl_hr) ** 2.2).astype(np.float64)
+    # Real on-orbit TROPOMI Band-5 solar irradiance [mol photons / (s m^2 nm)] from L1B_IR_UVN when available!
+    if os.path.exists(IR_UVN_NC):
+        lib = ctypes.CDLL("/home/suzunik/anaconda3/lib/libhdf5.so")
+        lib.H5open()
+        lib.H5Fopen.restype = ctypes.c_int64
+        lib.H5Fopen.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int64]
+        lib.H5Dopen2.restype = ctypes.c_int64
+        lib.H5Dopen2.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_int64]
+        lib.H5Dget_space.restype = ctypes.c_int64
+        lib.H5Dget_space.argtypes = [ctypes.c_int64]
+        lib.H5Sget_simple_extent_ndims.restype = ctypes.c_int
+        lib.H5Sget_simple_extent_ndims.argtypes = [ctypes.c_int64]
+        lib.H5Sget_simple_extent_dims.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p]
+        lib.H5Dread.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        lib.H5Sclose.argtypes = [ctypes.c_int64]; lib.H5Dclose.argtypes = [ctypes.c_int64]; lib.H5Fclose.argtypes = [ctypes.c_int64]
+        H5T_F32 = ctypes.c_int64.in_dll(lib, "H5T_NATIVE_FLOAT_g").value
+        def _rd(fid, path):
+            d = lib.H5Dopen2(fid, path.encode(), 0); s = lib.H5Dget_space(d)
+            nd = lib.H5Sget_simple_extent_ndims(s); dims = (ctypes.c_uint64 * nd)()
+            lib.H5Sget_simple_extent_dims(s, dims, None)
+            a = np.empty(tuple(int(dims[i]) for i in range(nd)), dtype=np.float32)
+            lib.H5Dread(d, H5T_F32, 0, 0, 0, a.ctypes.data)
+            lib.H5Sclose(s); lib.H5Dclose(d); return a
+        fid = lib.H5Fopen(IR_UVN_NC.encode(), 0, 0)
+        ir_b5 = _rd(fid, "/BAND5_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/irradiance")[0, 0]       # [448, 497]
+        wl_b5 = _rd(fid, "/BAND5_IRRADIANCE/STANDARD_MODE/INSTRUMENT/calibrated_wavelength")[0] # [448, 497]
+        lib.H5Fclose(fid)
+        w224, e224 = wl_b5[224], ir_b5[224]
+        ok = np.isfinite(w224) & np.isfinite(e224) & (e224 > 0) & (e224 < 1e10)
+        solar_hr = np.interp(wl_hr, w224[ok], e224[ok]).astype(np.float64)
+        print(f"[O2-B Solar] Loaded REAL on-orbit TROPOMI L1B_IR_UVN Band-5 irradiance (nadir med={np.median(solar_hr):.3e} mol/s/m2/nm)")
+    else:
+        solar_hr = (8.30e-6 * (690.0 / wl_hr) ** 1.0).astype(np.float64)
+        ir_b5 = wl_b5 = None
     # Gaussian fallback ISRF (FWHM = 0.38 nm for TROPOMI Band 5)
     fwhm = 0.38
     sig_g = fwhm / (2.0 * np.sqrt(2.0 * np.log(2.0)))
@@ -201,7 +234,7 @@ def build_o2b_bundle():
     for k in range(N_nom):
         g = np.exp(-0.5 * ((wl_hr - wl_nom[k]) / sig_g) ** 2) * dw
         W_isrf[k] = g / np.sum(g)
-    solar_nom = (W_isrf @ solar_hr).astype(np.float32)
+    solar_nom = np.interp(wl_nom, wl_hr, solar_hr).astype(np.float32)
     r_ring = np.zeros(N_nom, dtype=np.float32)
 
     # Pack OLUT v1 binary (exact 64-byte StaticBundleHeader matching o2a_static_bundle.bin!)
@@ -235,10 +268,10 @@ def build_o2b_bundle():
 
     # Build exact 448-row ESA Band-5 ISRF from /tmp/S5P_OPER_AUX_ISRF.nc if present
     if os.path.exists(ESA_ISRF_NC):
-        build_band5_isrf_448(wl_hr, wl_nom, solar_hr, dw)
+        build_band5_isrf_448(wl_hr, wl_nom, solar_hr, dw, ir_b5=ir_b5, wl_b5=wl_b5)
 
 
-def build_band5_isrf_448(wl_hr, wl_nom, solar_hr, dw_hr):
+def build_band5_isrf_448(wl_hr, wl_nom, solar_hr, dw_hr, ir_b5=None, wl_b5=None):
     lib = ctypes.CDLL("/home/suzunik/anaconda3/lib/libhdf5.so")
     lib.H5open()
     lib.H5Fopen.restype = ctypes.c_int64
@@ -285,13 +318,25 @@ def build_band5_isrf_448(wl_hr, wl_nom, solar_hr, dw_hr):
     u16 = np.clip(np.rint((isrf_sub / peak[:, :, None]) * 65535.0), 0, 65535).astype(np.uint16)
 
     sol_hr_dw = (solar_hr * dw_hr).astype(np.float32)
-    sol_nom_row = np.tile((np.interp(wl_nom, wl_hr, solar_hr)).astype(np.float32), (n_gpx, 1))
+    if ir_b5 is not None and wl_b5 is not None and ir_b5.shape[0] == n_gpx:
+        # Exact per-row on-orbit TROPOMI L1B_IR_UVN Band-5 irradiance (captures row-to-row diffuser & optical smile!)
+        sol_nom_row = np.empty((n_gpx, len(wl_nom)), dtype=np.float32)
+        for g in range(n_gpx):
+            wg, eg = wl_b5[g], ir_b5[g]
+            ok = np.isfinite(wg) & np.isfinite(eg) & (eg > 0) & (eg < 1e10)
+            if ok.sum() > 20:
+                sol_nom_row[g] = np.interp(wl_nom, wg[ok], eg[ok]).astype(np.float32)
+            else:
+                sol_nom_row[g] = np.interp(wl_nom, wl_hr, solar_hr).astype(np.float32)
+    else:
+        sol_nom_row = np.tile((np.interp(wl_nom, wl_hr, solar_hr)).astype(np.float32), (n_gpx, 1))
 
     with open(OUT_B5_ISRF, "wb") as f:
+        # Exact 64-byte RowIsrfHeader (<8I8f): magic, version, n_gpx, n_cwl, n_dwl, N_hr, N_nom, reserved, dwl_min..step, pad[5]
         f.write(struct.pack(
-            "<7I3f",
-            ROW_ISRF_MAGIC, 2, n_gpx, n_cwl, n_dwl, len(wl_hr), len(wl_nom),
-            dwl_min, dwl_max, dwl_step,
+            "<8I8f",
+            ROW_ISRF_MAGIC, 2, n_gpx, n_cwl, n_dwl, len(wl_hr), len(wl_nom), 0,
+            dwl_min, dwl_max, dwl_step, 0.0, 0.0, 0.0, 0.0, 0.0,
         ))
         f.write(cwl_sub.tobytes())
         f.write(sol_hr_dw.tobytes())

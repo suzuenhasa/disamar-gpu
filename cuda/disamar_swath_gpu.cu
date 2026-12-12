@@ -2840,17 +2840,16 @@ void run_orbit_hdf5_engine(
                             int hi = (int)(std::upper_bound(wl_hr_B.begin(), wl_hr_B.end(), w0 + irhB.dwl_max) - wl_hr_B.begin()) - 1;
                             if (hi < lo) hi = lo;
                             h_wlo[gk] = lo; h_whi[gk] = hi;
-                            float pk0 = irB_peak[gx*ncwl+ic]*(1.0f/65535.0f), pk1 = irB_peak[gx*ncwl+ic+1]*(1.0f/65535.0f);
-                            const uint16_t* r0 = irB_u16.data() + ((size_t)gx*ncwl+ic)*ndwl; const uint16_t* r1 = r0 + ndwl;
-                            double num = 0.0, den = 0.0;
-                            for (int w = lo; w <= hi; ++w) {
-                                float u = ((wl_hr_B[w] - w0) - irhB.dwl_min) * inv_ds;
-                                int i0 = std::min(ndwl - 2, std::max(0, (int)u)); float fu = u - (float)i0;
-                                float k0 = ((1.0f - fu)*r0[i0] + fu*r0[i0+1])*pk0, k1 = ((1.0f - fu)*r1[i0] + fu*r1[i0+1])*pk1;
-                                double ker = (1.0 - tc)*k0 + tc*k1;
-                                num += ker * (double)irB_sol_hr_dw[w]; den += ker * (double)irB_dw_hr[w];
+                            // Use exact per-row on-orbit TROPOMI L1B_IR_UVN irradiance (irB_sol_nom_row[gx]) interpolated to native w0
+                            // so we preserve exact row-to-row radiometric calibration without double-convolving Fraunhofer lines!
+                            const float* srow = irB_sol_nom_row.data() + (size_t)gx * N_nom_B;
+                            int j = (int)(std::lower_bound(wl_nom_B.begin(), wl_nom_B.end(), w0) - wl_nom_B.begin());
+                            if (j <= 0) h_nsol[gk] = srow[0];
+                            else if (j >= N_nom_B) h_nsol[gk] = srow[N_nom_B - 1];
+                            else {
+                                float t = (w0 - wl_nom_B[j - 1]) / fmaxf(1e-6f, wl_nom_B[j] - wl_nom_B[j - 1]);
+                                h_nsol[gk] = (1.0f - t) * srow[j - 1] + t * srow[j];
                             }
-                            h_nsol[gk] = (float)(num / fmax(1e-30, den));
                         }
                     }
                     d_irB_solhr = up(irB_sol_hr_dw); d_irB_nat_wl = up(h_nwl); d_irB_nat_sol = up(h_nsol);
