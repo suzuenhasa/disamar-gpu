@@ -38,12 +38,14 @@ static constexpr uint32_t PQF_BOUND_CLIPPED    = 1u << 3;
 static constexpr uint32_t PQF_SUNGLINT_RISK    = 1u << 4;
 static constexpr uint32_t PQF_PURE_L1B_SCREEN  = 1u << 5;
 static constexpr uint32_t PQF_VECTOR_RT        = 1u << 6;
+static constexpr uint32_t PQF_BILAYER_AAC      = 1u << 7;
 
 struct PixelResultRecord {
     int32_t scanline, gpx;
     float lat, lon, z_surf_km, op_alh_km;
     float z_amsl_km, z_agl_km, aod, A0, A1, c_rrs, dl_nm;
     float aer_ssa, aer_dz_km;
+    float cld_amsl_km, cld_cod;
     float chi2_dof;
     int32_t n_iter;
     float sig_alh_km, sig_aod, sig_A0, sig_A1;
@@ -144,7 +146,7 @@ inline bool write_cf_netcdf4(
     const std::vector<PixelResultRecord>& recs,
     const std::string& mode_name, int stokes_dim, const std::string& met_src,
     const std::string& l1b_src, bool pure_l1b,
-    double gpu_sec, double wall_sec, float esd_au)
+    double gpu_sec, double wall_sec, float esd_au, bool bilayer_mode = false)
 {
     hid_t fcpl = H5Pcreate(H5P_FILE_CREATE);
     H5Pset_link_creation_order(fcpl, H5P_CRT_ORDER_TRACKED | H5P_CRT_ORDER_INDEXED);
@@ -162,6 +164,7 @@ inline bool write_cf_netcdf4(
     set_str_attr(f, "meteorology_source", met_src);
     set_str_attr(f, "input_l1b", l1b_src);
     set_i32_attr(f, "pure_l1b_mode", pure_l1b ? 1 : 0);
+    set_i32_attr(f, "bilayer_aac_mode", bilayer_mode ? 1 : 0);
     set_i32_attr(f, "retrieved_pixel_count", (int32_t)recs.size());
     set_f32_attr(f, "gpu_elapsed_seconds", (float)gpu_sec);
     set_f32_attr(f, "wall_elapsed_seconds", (float)wall_sec);
@@ -185,6 +188,7 @@ inline bool write_cf_netcdf4(
     std::vector<float> v_dfs(N2, NC_FILL_F32), v_akalh(N2, NC_FILL_F32), v_akaod(N2, NC_FILL_F32);
     std::vector<float> v_dl(N2, NC_FILL_F32), v_opalh(N2, NC_FILL_F32);
     std::vector<float> v_ssa(N2, NC_FILL_F32), v_dz(N2, NC_FILL_F32);
+    std::vector<float> v_cldh(N2, NC_FILL_F32), v_cod(N2, NC_FILL_F32);
     std::vector<uint32_t> v_pqf(N2, 0u);
 
     for (const auto& r : recs) {
@@ -210,6 +214,10 @@ inline bool write_cf_netcdf4(
         v_dl[k]      = r.dl_nm;
         v_ssa[k]     = r.aer_ssa;
         v_dz[k]      = r.aer_dz_km;
+        if (bilayer_mode) {
+            v_cldh[k] = r.cld_amsl_km * 1000.0f;
+            v_cod[k]  = r.cld_cod;
+        }
         if (std::isfinite(r.op_alh_km) && r.op_alh_km > 0.0f) v_opalh[k] = r.op_alh_km * 1000.0f;
         v_pqf[k]     = r.pqf;
     }
@@ -235,6 +243,10 @@ inline bool write_cf_netcdf4(
     write_3d_f32(g_det, "wavelength_calibration_offset",     n_scan, n_gpx, v_dl,    d_time, d_scan, d_gpx, "nm", "Retrieved per-pixel spectral wavelength shift");
     write_3d_f32(g_det, "aerosol_single_scattering_albedo",  n_scan, n_gpx, v_ssa,   d_time, d_scan, d_gpx, "1",  "Aerosol single-scattering albedo at 760 nm");
     write_3d_f32(g_det, "aerosol_layer_thickness_km",        n_scan, n_gpx, v_dz,    d_time, d_scan, d_gpx, "km", "Aerosol geometric layer thickness");
+    if (bilayer_mode) {
+        write_3d_f32(g_det, "cloud_mid_height",        n_scan, n_gpx, v_cldh, d_time, d_scan, d_gpx, "m", "Retrieved underlying cloud deck mid-height AMSL (Bi-Layer AAC mode)");
+        write_3d_f32(g_det, "cloud_optical_thickness", n_scan, n_gpx, v_cod,  d_time, d_scan, d_gpx, "1", "Retrieved underlying cloud optical depth at 760 nm (Bi-Layer AAC mode)");
+    }
     write_3d_f32(g_det, "reference_knmi_alh",                n_scan, n_gpx, v_opalh, d_time, d_scan, d_gpx, "m",  "Co-located operational KNMI L2 ALH (when --l2 supplied)");
     write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt");
 

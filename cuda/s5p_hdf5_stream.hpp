@@ -142,9 +142,11 @@ struct OrbitIndex {
     int ch0 = 0, ch1 = 0, n_ch_win = 0;
     int doy = 154;
     bool pure_l1b = false;
+    bool bilayer_mode = false;
     float esd_au = 1.0f, dau2 = 1.0f;
     float cloud_refl_max = 0.44f;   // Native O2-A continuum reflectance cloud screen in pure-L1B mode
     float cloud_depth_max = 0.62f;  // Native O2-A core/continuum ratio screen for high clouds
+    float bilayer_refl_min = 0.30f; // Minimum Band-6 continuum reflectance for Aerosol-Above-Cloud mode
     std::vector<float> wl_win;      // [n_gpx * n_ch_win]
     std::vector<OrbitPixelMeta> pixels;
 };
@@ -153,10 +155,11 @@ inline OrbitIndex index_s5p_orbit(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
     const met_prof::MetGrid& met_grid,
     float wl_nom_min, float wl_nom_max, float qa_min, int max_pixels,
-    float cloud_refl_max = 0.44f)
+    float cloud_refl_max = 0.44f, bool bilayer_mode = false)
 {
     OrbitIndex idx;
     idx.pure_l1b = l2_path.empty();
+    idx.bilayer_mode = bilayer_mode;
     idx.doy = met_prof::parse_doy_from_path(l1b_path);
     idx.cloud_refl_max = cloud_refl_max;
 
@@ -249,6 +252,28 @@ inline OrbitIndex index_s5p_orbit(
             for (int gx = 0; gx < ng; ++gx) {
                 size_t k = (size_t)sc * ng + gx;
                 float qv = qa[k], hm = alh_m[k], sz = sza[k], vz = vza[k], ao = aod[k], al = alb[k], sp = sp_pa[k];
+                if (bilayer_mode) {
+                    // Recover cloudy/discarded pixels (qa < qa_min) for Aerosol-Above-Cloud bi-layer retrieval!
+                    if (qv >= qa_min) continue;
+                    if (!(sz >= 0.0f && sz < 75.0f) || !(vz >= 0.0f && vz < 68.0f)) continue;
+                    if (!(lat[k] >= -90.0f && lat[k] <= 90.0f) || !(lon[k] >= -180.0f && lon[k] <= 180.0f)) continue;
+                    float sp_hpa = (sp > 40000.0f && sp < 110000.0f) ? ((sp > 2000.0f) ? (sp * 0.01f) : sp) : 1013.25f;
+                    float raa = fmodf(fabsf(saa[k] - vaa[k]), 360.0f);
+                    if (raa > 180.0f) raa = 360.0f - raa;
+                    float z_km = (has_zsurf && fabsf(zsurf_m[k]) < 15000.0f) ? (zsurf_m[k] * 1e-3f) : -999.0f;
+                    OrbitPixelMeta pm{};
+                    pm.scanline = sc; pm.gpx = gx; pm.lat = lat[k]; pm.lon = lon[k];
+                    pm.sza = sz; pm.vza = vz; pm.raa = raa;
+                    pm.surf_p_hpa = fminf(1050.0f, fmaxf(500.0f, sp_hpa));
+                    pm.z_surf_km  = z_km;
+                    pm.alb        = (al > 0.005f && al < 0.85f) ? al : 0.08f;
+                    pm.aod        = 0.50f;
+                    pm.op_alh_km  = NAN; // Discarded by KNMI operational AER_LH!
+                    pm.glint_risk = (compute_glint_angle_deg(sz, vz, raa) < 18.0f) ? 1 : 0;
+                    met_prof::sample_pixel_met(met_grid, pm.lat, pm.lon, idx.doy, pm.T_met);
+                    idx.pixels.push_back(pm);
+                    continue;
+                }
                 if (qv < qa_min || !(hm > 0.0f && hm < 1e20f) || !(sz >= 0.0f && sz < 78.0f) || !(vz >= 0.0f && vz < 70.0f)) continue;
                 if (!(ao > 0.05f && ao < 10.0f) || !(al > 0.0f && al < 1.0f) || !(sp > 40000.0f && sp < 110000.0f)) continue;
                 float sp_hpa = (sp > 2000.0f) ? (sp * 0.01f) : sp;
@@ -672,7 +697,25 @@ inline void producer_stream_l1b(
             const uint8_t* q_row = cur_ql  + src_off;
             float alb_use = pm.alb;
 
-            if (idx.pure_l1b) {
+            if (idx.bilayer_mode) {
+                // Keep bright cloud-deck pixels (758 nm continuum R_cont >= 0.30) for Bi-Layer Aerosol-Above-Cloud!
+                const float* w_row = idx.wl_win.data() + (size_t)pm.gpx * ncw;
+                float mu0 = fmaxf(0.05f, cosf(pm.sza * 0.01745329252f));
+                float rscale = 3.14159265359f * idx.dau2 / (mu0 * fmaxf(1e-30f, solar_758_ref));
+                float sum_cont = 0.0f;
+                int n_cont = 0, n_good = 0;
+                for (int c = 0; c < ncw; ++c) {
+                    if (q_row[c] < 50 || !(r_row[c] > 0.0f && r_row[c] < 1e30f)) continue;
+                    ++n_good;
+                    float wl = w_row[c];
+                    if (wl >= 758.0f && wl <= 759.2f) { sum_cont += r_row[c] * rscale; ++n_cont; }
+                }
+                if (n_good < 40 || n_cont < 2) continue;
+                float R_cont = sum_cont / (float)n_cont;
+                if (R_cont < idx.bilayer_refl_min || R_cont > 1.15f) {
+                    ++n_screened_cloud; continue;
+                }
+            } else if (idx.pure_l1b) {
                 // Native O2-A Band-6 cloud, sunglint & surface-albedo screening (ZERO L2 dependency!)
                 const float* w_row = idx.wl_win.data() + (size_t)pm.gpx * ncw;
                 float mu0 = fmaxf(0.05f, cosf(pm.sza * 0.01745329252f));
