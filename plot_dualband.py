@@ -10,7 +10,15 @@ import matplotlib.gridspec as gridspec
 
 
 def load_nc(path):
-    lib = ctypes.CDLL("/home/suzunik/anaconda3/lib/libhdf5.so")
+    lib = None
+    for cand in ("/home/suzunik/anaconda3/lib/libhdf5.so", "libhdf5.so", "libhdf5.so.310", "libhdf5.so.103"):
+        try:
+            lib = ctypes.CDLL(cand)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        raise RuntimeError("Could not load libhdf5.so")
     lib.H5open()
     lib.H5Fopen.restype = ctypes.c_int64
     lib.H5Fopen.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int64]
