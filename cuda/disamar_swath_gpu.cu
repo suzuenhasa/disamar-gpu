@@ -269,21 +269,58 @@ __global__ void k_build_atmosphere(
 }
 
 __global__ void k_resample_l1b_spectra(
-    int Pn, int N_nom, int n_ch_win, float dau2,
+    int Pn, int N_nom, int n_ch_win, float dau2, int n_gpx_isrf,
     const int* __restrict__ gpx_idx, const float* __restrict__ sza_deg,
     const float* __restrict__ wl_win_grid,
     const float* __restrict__ raw_rad, const float* __restrict__ raw_ndb, const uint8_t* __restrict__ raw_ql,
     const float* __restrict__ wl_nom, const float* __restrict__ solar_nom,
+    const int* __restrict__ nat_c0, const int* __restrict__ nat_n, const float* __restrict__ nat_sol_row,
     float* __restrict__ y_meas_out, float* __restrict__ se_meas_out)
 {
     static constexpr int MAX_CH_WIN = 512;
     int p = blockIdx.x;
     if (p >= Pn) return;
     int tid = threadIdx.x;
+    int gx = gpx_idx[p];
+    float mu0 = fmaxf(1e-4f, cosf(sza_deg[p] * DEG2RAD));
+    float scale = 3.14159265358979323846f * dau2 / mu0;
+
+    // Fast unblurred native-detector path (ZERO linear interpolation of TROPOMI L1B radiances!)
+    if (nat_sol_row && gx >= 0 && gx < n_gpx_isrf) {
+        int c0 = nat_c0[gx], nn = nat_n[gx];
+        const float* rad_r = raw_rad + (size_t)p * n_ch_win;
+        const float* ndb_r = raw_ndb + (size_t)p * n_ch_win;
+        const uint8_t* ql_r = raw_ql + (size_t)p * n_ch_win;
+        const float* sol_r = nat_sol_row + (size_t)gx * N_nom;
+        for (int k = tid; k < N_nom; k += blockDim.x) {
+            if (k >= nn) {
+                y_meas_out[(size_t)p * N_nom + k]  = 0.0f;
+                se_meas_out[(size_t)p * N_nom + k] = 1e10f;
+                continue;
+            }
+            int c = c0 + k;
+            float r = rad_r[c], db = ndb_r[c];
+            uint8_t q = ql_r[c];
+            if (!(r > 0.0f && r < 1e30f) || db <= -127.0f || q < 50) {
+                y_meas_out[(size_t)p * N_nom + k]  = 0.0f;
+                se_meas_out[(size_t)p * N_nom + k] = 1e10f;
+                continue;
+            }
+            float snr = fmaxf(1.0f, powf(10.0f, db * 0.1f));
+            float inv_sol = 1.0f / fmaxf(1e-30f, sol_r[k]);
+            float y  = r * scale * inv_sol;
+            float sy = (r / snr) * scale * inv_sol;
+            float floor_s = 0.002f * fmaxf(y, 0.01f);
+            y_meas_out[(size_t)p * N_nom + k]  = y;
+            se_meas_out[(size_t)p * N_nom + k] = sy * sy + floor_s * floor_s;
+        }
+        return;
+    }
+
+    // Legacy static-grid linear interpolation path (when --use-row-isrf 0)
     __shared__ float s_wlv[MAX_CH_WIN], s_radv[MAX_CH_WIN], s_sigv[MAX_CH_WIN];
     __shared__ int sh_nv;
     if (tid == 0) {
-        int gx = gpx_idx[p];
         const float* wl_r  = wl_win_grid + (size_t)gx * n_ch_win;
         const float* rad_r = raw_rad + (size_t)p * n_ch_win;
         const float* ndb_r = raw_ndb + (size_t)p * n_ch_win;
@@ -305,8 +342,6 @@ __global__ void k_resample_l1b_spectra(
     }
     __syncthreads();
     int nv = sh_nv;
-    float mu0 = fmaxf(1e-4f, cosf(sza_deg[p] * DEG2RAD));
-    float scale = 3.14159265358979323846f * dau2 / mu0;
     for (int k = tid; k < N_nom; k += blockDim.x) {
         if (nv < 20) {
             y_meas_out[(size_t)p * N_nom + k]  = 0.2f;
@@ -322,6 +357,78 @@ __global__ void k_resample_l1b_spectra(
         float floor_s = 0.002f * fmaxf(y, 0.01f);
         y_meas_out[(size_t)p * N_nom + k]  = y;
         se_meas_out[(size_t)p * N_nom + k] = sy * sy + floor_s * floor_s;
+    }
+}
+
+// Exact per-row 448-gpx TROPOMI Band-6 ISRF convolution directly from official ESA CKD
+// at each detector row's EXACT native optical-smile wavelength grid (ZERO radiance interpolation)!
+struct RowIsrfHeader {
+    uint32_t magic, version, n_gpx, n_cwl, n_dwl, N_hr, N_nom, reserved;
+    float dwl_min, dwl_max, dwl_step, pad[5];
+};
+static constexpr uint32_t ROW_ISRF_MAGIC = 0x46525349u; // "ISRF"
+
+__global__ void k_convolve_isrf_per_row(
+    int n_act, int stride, int N_hr, int N_nom,
+    int n_gpx, int n_cwl, int n_dwl, float dwl_min, float inv_dwl_step,
+    const int* __restrict__ act_list, const int* __restrict__ gpx_idx,
+    const float* __restrict__ wl_hr, const float* __restrict__ nat_wl_row,
+    const int* __restrict__ nat_n, const float* __restrict__ sol_hr_dw,
+    const int* __restrict__ w_lo_row, const int* __restrict__ w_hi_row,
+    const int* __restrict__ cwl_ic_row, const float* __restrict__ cwl_tc_row,
+    const float* __restrict__ isrf_peak, const uint16_t* __restrict__ isrf_u16,
+    const float* __restrict__ FK_hr, float* __restrict__ out_compact)
+{
+    int ai = blockIdx.x, k = threadIdx.x;
+    if (ai >= n_act || k >= N_nom) return;
+    int p = act_list[ai];
+    int gx = min(n_gpx - 1, max(0, gpx_idx[p]));
+    if (k >= nat_n[gx]) {
+        for (int s = 0; s < stride; ++s) out_compact[(size_t)(ai * stride + s) * N_nom + k] = 0.0f;
+        return;
+    }
+    int gk = gx * N_nom + k;
+    int ic = cwl_ic_row[gk];
+    float tc = cwl_tc_row[gk];
+    float w0 = nat_wl_row[gk];
+    int lo = w_lo_row[gk], hi = w_hi_row[gk];
+
+    float pk0 = isrf_peak[gx * n_cwl + ic] * (1.0f / 65535.0f);
+    float pk1 = isrf_peak[gx * n_cwl + ic + 1] * (1.0f / 65535.0f);
+    const uint16_t* row0 = isrf_u16 + ((size_t)gx * n_cwl + ic) * n_dwl;
+    const uint16_t* row1 = row0 + n_dwl;
+
+    const float* fk0 = FK_hr + (size_t)(ai * stride + 0) * N_hr;
+    const float* fk1 = (stride > 1) ? (fk0 + N_hr) : nullptr;
+    const float* fk2 = (stride > 2) ? (fk0 + 2 * N_hr) : nullptr;
+    const float* fk3 = (stride > 3) ? (fk0 + 3 * N_hr) : nullptr;
+    const float* fk4 = (stride > 4) ? (fk0 + 4 * N_hr) : nullptr;
+
+    float sw = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    for (int w = lo; w <= hi; ++w) {
+        float u = (wl_hr[w] - w0 - dwl_min) * inv_dwl_step;
+        if (u < 0.0f || u > (float)(n_dwl - 1)) continue;
+        int i0 = min(n_dwl - 2, max(0, (int)u));
+        float fu = u - (float)i0;
+        float k0 = ((1.0f - fu) * (float)row0[i0] + fu * (float)row0[i0 + 1]) * pk0;
+        float k1 = ((1.0f - fu) * (float)row1[i0] + fu * (float)row1[i0 + 1]) * pk1;
+        float wt = ((1.0f - tc) * k0 + tc * k1) * sol_hr_dw[w];
+        sw += wt;
+        a0 = fmaf(wt, fk0[w], a0);
+        if (stride > 1) {
+            a1 = fmaf(wt, fk1[w], a1);
+            a2 = fmaf(wt, fk2[w], a2);
+            a3 = fmaf(wt, fk3[w], a3);
+            a4 = fmaf(wt, fk4[w], a4);
+        }
+    }
+    float inv_sw = 1.0f / fmaxf(1e-30f, sw);
+    out_compact[(size_t)(ai * stride + 0) * N_nom + k] = a0 * inv_sw;
+    if (stride > 1) {
+        out_compact[(size_t)(ai * stride + 1) * N_nom + k] = a1 * inv_sw;
+        out_compact[(size_t)(ai * stride + 2) * N_nom + k] = a2 * inv_sw;
+        out_compact[(size_t)(ai * stride + 3) * N_nom + k] = a3 * inv_sw;
+        out_compact[(size_t)(ai * stride + 4) * N_nom + k] = a4 * inv_sw;
     }
 }
 
@@ -1554,13 +1661,22 @@ __global__ void k_extract_f_nom_cal(
     int P, int N_nom, int stride,
     const float* __restrict__ FK_nom, const float* __restrict__ state_x,
     const float* __restrict__ wl_nom, const float* __restrict__ r_ring,
-    float* __restrict__ F_out)
+    float* __restrict__ F_out,
+    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr)
 {
     int idx = blockIdx.x*blockDim.x + threadIdx.x; if (idx >= P*N_nom) return;
     int p = idx/N_nom, k = idx%N_nom;
     const float* F = FK_nom + (size_t)(p*stride)*N_nom;
+    int n_use = N_nom;
+    const float* wl_use = wl_nom;
+    if (nat_wl_row && gpx_idx) {
+        int gx = gpx_idx[p];
+        n_use = nat_n[gx];
+        wl_use = nat_wl_row + (size_t)gx * N_nom;
+        if (k >= n_use) { F_out[idx] = 0.0f; return; }
+    }
     float c_rrs = state_x[p*NX+4], dl_nm = state_x[p*NX+5];
-    F_out[idx] = F[k] * (1.0f + c_rrs * r_ring[k]) + dl_nm * eval_dF_dl(F, wl_nom, k, N_nom);
+    F_out[idx] = F[k] * (1.0f + c_rrs * r_ring[k]) + dl_nm * eval_dF_dl(F, wl_use, k, n_use);
 }
 
 __global__ void k_oe_propose_compact(
@@ -1568,35 +1684,46 @@ __global__ void k_oe_propose_compact(
     const float* __restrict__ y_meas, const float* __restrict__ se_meas, const float* __restrict__ FK_nom,
     const float* __restrict__ wl_nom, const float* __restrict__ r_ring,
     const float* __restrict__ x_cur, const float* __restrict__ x_prior, const float* __restrict__ inv_sa, const float* __restrict__ gamma_arr,
-    float* __restrict__ cost_cur_out, float* __restrict__ chi2_cur_out, float* __restrict__ x_trial_out)
+    float* __restrict__ cost_cur_out, float* __restrict__ chi2_cur_out, float* __restrict__ x_trial_out,
+    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
+    int n_use = N_nom;
+    const float* wl_use = wl_nom;
+    if (nat_wl_row && gpx_idx) {
+        int gx = gpx_idx[p];
+        n_use = nat_n[gx];
+        wl_use = nat_wl_row + (size_t)gx * N_nom;
+    }
     const float *y=y_meas+(size_t)p*N_nom, *se=se_meas+(size_t)p*N_nom;
     const float *F=FK_nom+(size_t)(p*5+0)*N_nom, *K0=FK_nom+(size_t)(p*5+1)*N_nom, *K1=FK_nom+(size_t)(p*5+2)*N_nom, *K2=FK_nom+(size_t)(p*5+3)*N_nom, *K3=FK_nom+(size_t)(p*5+4)*N_nom;
     const float c_rrs = x_cur[p*NX+4], dl_nm = x_cur[p*NX+5];
-    // 1 (chi2) + 21 (upper tri 6x6) + 6 (grad) = 28 floats
-    float loc[28]={0};
-    for (int k=tid;k<N_nom;k+=blockDim.x) {
+    // 1 (chi2) + 21 (upper tri 6x6) + 6 (grad) + 1 (n_eff) = 29 floats
+    float loc[29]={0};
+    for (int k=tid;k<n_use;k+=blockDim.x) {
+        if (se[k] > 1e5f) continue;
         float w=1.0f/fmaxf(1e-12f,se[k]);
         float rr = r_ring[k], fac = 1.0f + c_rrs * rr;
-        float dF = eval_dF_dl(F, wl_nom, k, N_nom);
+        float dF = eval_dF_dl(F, wl_use, k, n_use);
         float Fcal = F[k]*fac + dl_nm*dF;
         float r = y[k] - Fcal;
         float kv[NX] = {K0[k]*fac, K1[k]*fac, K2[k]*fac, K3[k]*fac, F[k]*rr, dF};
         loc[0] += w*r*r;
+        loc[28] += 1.0f;
         int id = 1;
         for (int i=0;i<NX;++i) {
             loc[22+i] += w*kv[i]*r;
             for (int j=i;j<NX;++j) loc[id++] += w*kv[i]*kv[j];
         }
     }
-    __shared__ float sm[128][28];
-    for(int c=0;c<28;++c) sm[tid][c]=loc[c];
+    __shared__ float sm[128][29];
+    for(int c=0;c<29;++c) sm[tid][c]=loc[c];
     __syncthreads();
-    for(int s=64;s>0;s>>=1){ if(tid<s) for(int c=0;c<28;++c) sm[tid][c]+=sm[tid+s][c]; __syncthreads(); }
+    for(int s=64;s>0;s>>=1){ if(tid<s) for(int c=0;c<29;++c) sm[tid][c]+=sm[tid+s][c]; __syncthreads(); }
     if (tid==0) {
         double H[NX][NX], g[NX], chi2=sm[0][0], pc=0, gam=gamma_arr[p];
+        float n_eff = fmaxf(1.0f, sm[0][28]);
         int id=1;
         for(int i=0;i<NX;++i){ g[i]=sm[0][22+i]; for(int j=i;j<NX;++j){ H[i][j]=sm[0][id]; H[j][i]=sm[0][id]; ++id; } }
         for(int i=0;i<NX;++i){
@@ -1604,7 +1731,7 @@ __global__ void k_oe_propose_compact(
             pc += isa*dx*dx; g[i] -= isa*dx;
             H[i][i] += isa + gam*fmax(isa, H[i][i]);
         }
-        cost_cur_out[p]=(float)(chi2+pc); chi2_cur_out[p]=(float)(chi2/N_nom);
+        cost_cur_out[p]=(float)(chi2+pc); chi2_cur_out[p]=(float)(chi2/n_eff);
         double dx[NX]={0};
         for(int k=0;k<NX;++k){
             int pr=k; double mx=fabs(H[k][k]);
@@ -1646,27 +1773,37 @@ __global__ void k_oe_accept_compact(
     float* __restrict__ FK_nom_cur, const float* __restrict__ FK_nom_trial_compact,
     float* __restrict__ x_cur, const float* __restrict__ x_trial,
     const float* __restrict__ x_prior, const float* __restrict__ inv_sa,
-    const float* __restrict__ cost_cur, float* __restrict__ chi2_out, float* __restrict__ gamma_arr, int* __restrict__ iter_cnt)
+    const float* __restrict__ cost_cur, float* __restrict__ chi2_out, float* __restrict__ gamma_arr, int* __restrict__ iter_cnt,
+    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
+    int n_use = N_nom;
+    const float* wl_use = wl_nom;
+    if (nat_wl_row && gpx_idx) {
+        int gx = gpx_idx[p];
+        n_use = nat_n[gx];
+        wl_use = nat_wl_row + (size_t)gx * N_nom;
+    }
     const float *y=y_meas+(size_t)p*N_nom, *se=se_meas+(size_t)p*N_nom, *Ft=FK_nom_trial_compact+(size_t)(ai*trial_stride)*N_nom;
     const float c_rrs = x_trial[p*NX+4], dl_nm = x_trial[p*NX+5];
-    float loc=0;
-    for(int k=tid;k<N_nom;k+=blockDim.x){
-        float Fcal = Ft[k]*(1.0f + c_rrs*r_ring[k]) + dl_nm*eval_dF_dl(Ft, wl_nom, k, N_nom);
-        float r=y[k]-Fcal; loc+=r*r/fmaxf(1e-12f,se[k]);
+    float loc=0, loc_n=0;
+    for(int k=tid;k<n_use;k+=blockDim.x){
+        if (se[k] > 1e5f) continue;
+        float Fcal = Ft[k]*(1.0f + c_rrs*r_ring[k]) + dl_nm*eval_dF_dl(Ft, wl_use, k, n_use);
+        float r=y[k]-Fcal; loc+=r*r/fmaxf(1e-12f,se[k]); loc_n += 1.0f;
     }
-    __shared__ float sm[128]; __shared__ bool accepted; sm[tid]=loc; __syncthreads();
-    for(int s=64;s>0;s>>=1){if(tid<s) sm[tid]+=sm[tid+s]; __syncthreads();}
+    __shared__ float sm[128], sm_n[128]; __shared__ bool accepted; sm[tid]=loc; sm_n[tid]=loc_n; __syncthreads();
+    for(int s=64;s>0;s>>=1){if(tid<s){ sm[tid]+=sm[tid+s]; sm_n[tid]+=sm_n[tid+s]; } __syncthreads();}
     if (tid==0) {
         double c2=sm[0], pt=0;
+        float n_eff = fmaxf(1.0f, sm_n[0]);
         for(int i=0;i<NX;++i){ double dx=x_trial[p*NX+i]-x_prior[p*NX+i]; pt+=inv_sa[i]*dx*dx; }
         float ct=(float)(c2+pt); iter_cnt[p]+=1; accepted=(ct<cost_cur[p]);
         if (accepted) {
             float dz=fabsf(x_trial[p*NX+0]-x_cur[p*NX+0]), da=fabsf(x_trial[p*NX+1]-x_cur[p*NX+1]), d0=fabsf(x_trial[p*NX+2]-x_cur[p*NX+2]);
             for(int i=0;i<NX;++i) x_cur[p*NX+i]=x_trial[p*NX+i];
-            chi2_out[p]=(float)(c2/N_nom); gamma_arr[p]=fmaxf(1e-3f,gamma_arr[p]*0.25f);
+            chi2_out[p]=(float)(c2/n_eff); gamma_arr[p]=fmaxf(1e-3f,gamma_arr[p]*0.25f);
             if (dz<0.05f && da<0.03f && d0<3e-3f) active_flags[p]=0;
         } else { gamma_arr[p]=fminf(1e4f,gamma_arr[p]*6.0f); if (gamma_arr[p]>=2e2f) active_flags[p]=0; }
     }
@@ -1689,10 +1826,18 @@ __global__ void k_oe_posterior_diagnostics(
     const float* __restrict__ wl_nom, const float* __restrict__ r_ring,
     const float* __restrict__ x_cur, const float* __restrict__ inv_sa,
     float* __restrict__ diag_out,   // [Pn * 7]: sig_alh, sig_aod, sig_A0, sig_A1, ak_alh, ak_aod, dfs
-    float* __restrict__ cov4x4_out) // [Pn * 16]: upper-left 4x4 posterior covariance
+    float* __restrict__ cov4x4_out, // [Pn * 16]: upper-left 4x4 posterior covariance
+    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr)
 {
     int p = blockIdx.x; if (p >= Pn) return;
     int tid = threadIdx.x;
+    int n_use = N_nom;
+    const float* wl_use = wl_nom;
+    if (nat_wl_row && gpx_idx) {
+        int gx = gpx_idx[p];
+        n_use = nat_n[gx];
+        wl_use = nat_wl_row + (size_t)gx * N_nom;
+    }
     const float *se = se_meas + (size_t)p * N_nom;
     const float *F  = FK_nom + (size_t)(p*5+0)*N_nom;
     const float *K0 = FK_nom + (size_t)(p*5+1)*N_nom, *K1 = FK_nom + (size_t)(p*5+2)*N_nom;
@@ -1700,10 +1845,11 @@ __global__ void k_oe_posterior_diagnostics(
     const float c_rrs = x_cur[p*NX+4];
 
     float loc[21] = {0}; // upper triangle of 6x6 K^T S_eps^-1 K
-    for (int k = tid; k < N_nom; k += blockDim.x) {
+    for (int k = tid; k < n_use; k += blockDim.x) {
+        if (se[k] > 1e5f) continue;
         float w = 1.0f / fmaxf(1e-12f, se[k]);
         float rr = r_ring[k], fac = 1.0f + c_rrs * rr;
-        float dF = eval_dF_dl(F, wl_nom, k, N_nom);
+        float dF = eval_dF_dl(F, wl_use, k, n_use);
         float kv[NX] = {K0[k]*fac, K1[k]*fac, K2[k]*fac, K3[k]*fac, F[k]*rr, dF};
         int id = 0;
         for (int i = 0; i < NX; ++i)
@@ -2075,7 +2221,8 @@ void run_swath_engine(
 template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM, bool USE_VEC3 = false>
 void run_orbit_hdf5_engine(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
-    const std::string& met_path, const std::string& lut_path, const std::string& nc_out_path,
+    const std::string& met_path, const std::string& lut_path, const std::string& isrf_path,
+    const std::string& nc_out_path,
     FILE* fout, bool do_retrieve, int max_iter, int P_TILE, bool write_spectra,
     float qa_min, int max_pixels, bool fit_ring, bool fit_shift, bool use_au_scale, bool use_per_px_met,
     float cloud_refl_max, float thresh_low, float thresh_high, uint32_t mode_id, const char* mode_name)
@@ -2110,6 +2257,35 @@ void run_orbit_hdf5_engine(
     auto r_ring = rd_lut(N_nom);
     auto z_ref = rd_lut(n_ref), lnp_ref = rd_lut(n_ref), T_ref = rd_lut(n_ref);
     fclose(flut);
+
+    // Optional exact 448-row ESA/KNMI Band-6 ISRF calibration table (cache/band6_isrf_448.bin v2)
+    bool has_row_isrf = false;
+    RowIsrfHeader irh{};
+    std::vector<float> ir_cwl, ir_sol_hr_dw, ir_dw_hr, ir_sol_nom_row, ir_peak;
+    std::vector<uint16_t> ir_u16;
+    if (!isrf_path.empty()) {
+        FILE* fir = fopen(isrf_path.c_str(), "rb");
+        if (fir) {
+            if (fread(&irh, sizeof(RowIsrfHeader), 1, fir) == 1 && irh.magic == ROW_ISRF_MAGIC && irh.version == 2 &&
+                (int)irh.N_hr == N_hr && (int)irh.N_nom == N_nom)
+            {
+                ir_cwl.resize(irh.n_cwl);
+                ir_sol_hr_dw.resize(N_hr);
+                ir_dw_hr.resize(N_hr);
+                ir_sol_nom_row.resize((size_t)irh.n_gpx * N_nom);
+                ir_peak.resize((size_t)irh.n_gpx * irh.n_cwl);
+                ir_u16.resize((size_t)irh.n_gpx * irh.n_cwl * irh.n_dwl);
+                bool ok = (fread(ir_cwl.data(), 4, ir_cwl.size(), fir) == ir_cwl.size()) &&
+                          (fread(ir_sol_hr_dw.data(), 4, ir_sol_hr_dw.size(), fir) == ir_sol_hr_dw.size()) &&
+                          (fread(ir_dw_hr.data(), 4, ir_dw_hr.size(), fir) == ir_dw_hr.size()) &&
+                          (fread(ir_sol_nom_row.data(), 4, ir_sol_nom_row.size(), fir) == ir_sol_nom_row.size()) &&
+                          (fread(ir_peak.data(), 4, ir_peak.size(), fir) == ir_peak.size()) &&
+                          (fread(ir_u16.data(), 2, ir_u16.size(), fir) == ir_u16.size());
+                if (ok) has_row_isrf = true;
+            }
+            fclose(fir);
+        }
+    }
 
     // Upload 1D atmosphere constants to GPU __constant__ memory
     float h_ze[N_LAY + 1], h_zq[N_SUB], h_dzq[N_SUB];
@@ -2159,6 +2335,71 @@ void run_orbit_hdf5_engine(
     float *d_Clut=up(C_lut), *d_Wisrf=up(W_isrf), *d_wlhr=up(wl_hr), *d_wlnom=up(wl_nom), *d_solnom=up(solar_nom), *d_rring=up(r_ring);
     float *d_rsig=up(ray_sig), *d_rb2=up(ray_b2), *d_ca0=up(cia_a0), *d_ca1=up(cia_a1), *d_ca2=up(cia_a2);
     float *d_wlwin = up(oidx.wl_win);
+    float *d_ir_solhr = nullptr, *d_ir_nat_wl = nullptr, *d_ir_nat_sol = nullptr, *d_ir_peak = nullptr, *d_ir_cwltc = nullptr;
+    int *d_ir_nat_c0 = nullptr, *d_ir_nat_n = nullptr, *d_ir_wlo = nullptr, *d_ir_whi = nullptr, *d_ir_cwlic = nullptr;
+    uint16_t *d_ir_u16 = nullptr;
+    if (has_row_isrf && (int)irh.n_gpx == oidx.n_gpx) {
+        const int ng = oidx.n_gpx, ncwl = (int)irh.n_cwl, ndwl = (int)irh.n_dwl;
+        const float inv_ds = 1.0f / irh.dwl_step;
+        std::vector<int>   h_nat_c0(ng, 0), h_nat_n(ng, 0);
+        std::vector<int>   h_wlo((size_t)ng * N_nom, 0), h_whi((size_t)ng * N_nom, 0), h_ic((size_t)ng * N_nom, 0);
+        std::vector<float> h_nat_wl((size_t)ng * N_nom, 0.0f), h_nat_sol((size_t)ng * N_nom, 1.0f), h_tc((size_t)ng * N_nom, 0.0f);
+        // Build exact native-detector wavelength & ESA-ISRF-convolved solar table for all 448 rows (ZERO radiance interpolation!)
+        for (int gx = 0; gx < ng; ++gx) {
+            const float* wrow = oidx.wl_win.data() + (size_t)gx * n_ch_win;
+            int c0 = 0;
+            while (c0 < n_ch_win && wrow[c0] < wl_nom.front() - 0.05f) ++c0;
+            int nn = 0;
+            while (c0 + nn < n_ch_win && nn < N_nom && wrow[c0 + nn] <= wl_nom.back() + 0.05f) ++nn;
+            h_nat_c0[gx] = c0;
+            h_nat_n[gx]  = nn;
+            for (int k = 0; k < nn; ++k) {
+                float w0 = wrow[c0 + k];
+                int gk = gx * N_nom + k;
+                h_nat_wl[gk] = w0;
+                int ic = 0; while (ic + 1 < ncwl - 1 && ir_cwl[ic + 1] < w0) ++ic;
+                float tc = fminf(1.0f, fmaxf(0.0f, (w0 - ir_cwl[ic]) / fmaxf(1e-6f, ir_cwl[ic + 1] - ir_cwl[ic])));
+                h_ic[gk] = ic; h_tc[gk] = tc;
+                int lo = (int)(std::lower_bound(wl_hr.begin(), wl_hr.end(), w0 + irh.dwl_min) - wl_hr.begin());
+                int hi = (int)(std::upper_bound(wl_hr.begin(), wl_hr.end(), w0 + irh.dwl_max) - wl_hr.begin()) - 1;
+                if (hi < lo) hi = lo;
+                h_wlo[gk] = lo; h_whi[gk] = hi;
+                // Exact ESA-ISRF-convolved solar irradiance at native detector wavelength w0!
+                float pk0 = ir_peak[gx * ncwl + ic] * (1.0f / 65535.0f);
+                float pk1 = ir_peak[gx * ncwl + ic + 1] * (1.0f / 65535.0f);
+                const uint16_t* r0 = ir_u16.data() + ((size_t)gx * ncwl + ic) * ndwl;
+                const uint16_t* r1 = r0 + ndwl;
+                double num = 0.0, den = 0.0;
+                for (int w = lo; w <= hi; ++w) {
+                    float u = (wl_hr[w] - w0 - irh.dwl_min) * inv_ds;
+                    if (u < 0.0f || u > (float)(ndwl - 1)) continue;
+                    int i0 = std::min(ndwl - 2, std::max(0, (int)u));
+                    float fu = u - (float)i0;
+                    float k0 = ((1.0f - fu) * (float)r0[i0] + fu * (float)r0[i0 + 1]) * pk0;
+                    float k1 = ((1.0f - fu) * (float)r1[i0] + fu * (float)r1[i0 + 1]) * pk1;
+                    double ker = (1.0 - tc) * k0 + tc * k1;
+                    num += ker * (double)ir_sol_hr_dw[w];
+                    den += ker * (double)ir_dw_hr[w];
+                }
+                h_nat_sol[gk] = (float)(num / fmax(1e-30, den));
+            }
+        }
+        printf("[ISRF] Loaded exact %d-row ESA Band-6 CKD ISRF on NATIVE optical-smile detector grid (%d ch/row, zero L1B interp!) from %s\n",
+               ng, h_nat_n[ng/2], isrf_path.c_str());
+        d_ir_solhr   = up(ir_sol_hr_dw);
+        d_ir_nat_wl  = up(h_nat_wl);
+        d_ir_nat_sol = up(h_nat_sol);
+        d_ir_peak    = up(ir_peak);
+        d_ir_cwltc   = up(h_tc);
+        al(&d_ir_nat_c0, ng);  CUDA_CHECK(cudaMemcpy(d_ir_nat_c0, h_nat_c0.data(), ng * sizeof(int), cudaMemcpyHostToDevice));
+        al(&d_ir_nat_n,  ng);  CUDA_CHECK(cudaMemcpy(d_ir_nat_n,  h_nat_n.data(),  ng * sizeof(int), cudaMemcpyHostToDevice));
+        al(&d_ir_wlo, h_wlo.size());  CUDA_CHECK(cudaMemcpy(d_ir_wlo,   h_wlo.data(), h_wlo.size() * sizeof(int), cudaMemcpyHostToDevice));
+        al(&d_ir_whi, h_whi.size());  CUDA_CHECK(cudaMemcpy(d_ir_whi,   h_whi.data(), h_whi.size() * sizeof(int), cudaMemcpyHostToDevice));
+        al(&d_ir_cwlic, h_ic.size()); CUDA_CHECK(cudaMemcpy(d_ir_cwlic, h_ic.data(),  h_ic.size()  * sizeof(int), cudaMemcpyHostToDevice));
+        al(&d_ir_u16, ir_u16.size()); CUDA_CHECK(cudaMemcpy(d_ir_u16, ir_u16.data(), ir_u16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    } else {
+        has_row_isrf = false;
+    }
 
     float *d_sza,*d_vza,*d_raa,*d_surfp,*d_zsurfin,*d_Tmet,*d_aodp,*d_albp,*d_zsurf,*d_rawrad,*d_rawndb;
     float *d_diag,*d_cov4;
@@ -2302,7 +2543,14 @@ void run_orbit_hdf5_engine(
         k_solve_rbf_hyper<N_ANC><<<n_act, 128>>>(n_act, N_hr, need_jac, d_al, d_awl, d_Ra, d_Ka, d_rb, d_drz, d_dra, d_drA, d_f4, d_rw);
         k_eval_rbf_hyper<N_ANC><<<dim3((N_hr+255)/256, n_act), 256>>>(n_act, N_hr, need_jac, d_al, d_awl, d_rw, d_rb, d_drz, d_dra, d_drA, d_f4, d_FKhr);
         const int stride = need_jac ? 5 : 1;
-        CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, N_nom, n_act * stride, N_hr, &one, d_Wisrf, N_nom, d_FKhr, N_hr, &zero, d_out_compact, N_nom));
+        if (has_row_isrf) {
+            k_convolve_isrf_per_row<<<n_act, 128>>>(
+                n_act, stride, N_hr, N_nom, (int)irh.n_gpx, (int)irh.n_cwl, (int)irh.n_dwl,
+                irh.dwl_min, 1.0f / irh.dwl_step, d_al, d_gpx, d_wlhr, d_ir_nat_wl, d_ir_nat_n, d_ir_solhr,
+                d_ir_wlo, d_ir_whi, d_ir_cwlic, d_ir_cwltc, d_ir_peak, d_ir_u16, d_FKhr, d_out_compact);
+        } else {
+            CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, N_nom, n_act * stride, N_hr, &one, d_Wisrf, N_nom, d_FKhr, N_hr, &zero, d_out_compact, N_nom));
+        }
     };
 
     std::vector<uint8_t> hf(P_TILE, 1);
@@ -2352,8 +2600,8 @@ void run_orbit_hdf5_engine(
             Pn, n_ref, bh.P_min, bh.P_max, bh.T_min, bh.T_max, c_rrs_prior, use_per_px_met,
             d_surfp, d_zsurfin, d_Tmet, d_aodp, d_albp, d_zsurf, d_sp, d_sT, d_sdz, d_sna, d_zl, d_xc, d_xp);
         k_resample_l1b_spectra<<<Pn, 128>>>(
-            Pn, N_nom, n_ch_win, dau2, d_gpx, d_sza, d_wlwin,
-            d_rawrad, d_rawndb, d_rawql, d_wlnom, d_solnom, d_y, d_se);
+            Pn, N_nom, n_ch_win, dau2, has_row_isrf ? (int)irh.n_gpx : 0, d_gpx, d_sza, d_wlwin,
+            d_rawrad, d_rawndb, d_rawql, d_wlnom, d_solnom, d_ir_nat_c0, d_ir_nat_n, d_ir_nat_sol, d_y, d_se);
 
         precompute_tile(Pn);
 
@@ -2365,7 +2613,7 @@ void run_orbit_hdf5_engine(
             memset(h_diag, 0, Pn * 7 * sizeof(float));
             memset(h_cov4, 0, Pn * 16 * sizeof(float));
             if (write_spectra) {
-                k_extract_f_nom_cal<<<(Pn*N_nom+255)/256, 256>>>(Pn, N_nom, 1, d_FKtr, d_xc, d_wlnom, d_rring, d_Fonly);
+                k_extract_f_nom_cal<<<(Pn*N_nom+255)/256, 256>>>(Pn, N_nom, 1, d_FKtr, d_xc, d_wlnom, d_rring, d_Fonly, d_gpx, d_ir_nat_wl, d_ir_nat_n);
                 CUDA_CHECK(cudaMemcpy(h_Fout, d_Fonly, (size_t)Pn * N_nom * 4, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_Yout, d_y,     (size_t)Pn * N_nom * 4, cudaMemcpyDeviceToHost));
             }
@@ -2380,14 +2628,14 @@ void run_orbit_hdf5_engine(
 
             for (int it = 0; it < max_iter && n_act > 0; ++it) {
                 bool nj = (it + 1 < max_iter);
-                k_oe_propose_compact<<<n_act, 128>>>(n_act, N_nom, d_al, d_y, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_xp, d_isa, d_gam, d_cc, d_chi2, d_xt);
+                k_oe_propose_compact<<<n_act, 128>>>(n_act, N_nom, d_al, d_y, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_xp, d_isa, d_gam, d_cc, d_chi2, d_xt, d_gpx, d_ir_nat_wl, d_ir_nat_n);
                 eval_compact(n_act, nj, d_xt, d_FKtr);
-                k_oe_accept_compact<<<n_act, 128>>>(n_act, N_nom, nj ? 5 : 1, d_al, d_af, d_y, d_se, d_wlnom, d_rring, d_FKnom, d_FKtr, d_xc, d_xt, d_xp, d_isa, d_cc, d_chi2, d_gam, d_ic);
+                k_oe_accept_compact<<<n_act, 128>>>(n_act, N_nom, nj ? 5 : 1, d_al, d_af, d_y, d_se, d_wlnom, d_rring, d_FKnom, d_FKtr, d_xc, d_xt, d_xp, d_isa, d_cc, d_chi2, d_gam, d_ic, d_gpx, d_ir_nat_wl, d_ir_nat_n);
                 k_compact_active<<<1, 1>>>(Pn, d_af, d_al, d_na);
                 CUDA_CHECK(cudaMemcpy(&n_act, d_na, 4, cudaMemcpyDeviceToHost));
             }
             if (!nc_out_path.empty()) {
-                k_oe_posterior_diagnostics<<<Pn, 128>>>(Pn, N_nom, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_isa, d_diag, d_cov4);
+                k_oe_posterior_diagnostics<<<Pn, 128>>>(Pn, N_nom, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_isa, d_diag, d_cov4, d_gpx, d_ir_nat_wl, d_ir_nat_n);
                 CUDA_CHECK(cudaMemcpy(h_diag, d_diag, Pn * 7 * 4,  cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_cov4, d_cov4, Pn * 16 * 4, cudaMemcpyDeviceToHost));
             }
@@ -2396,7 +2644,7 @@ void run_orbit_hdf5_engine(
             CUDA_CHECK(cudaMemcpy(h_chi2,  d_chi2,  Pn * 4,      cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_ic,    d_ic,    Pn * 4,      cudaMemcpyDeviceToHost));
             if (write_spectra) {
-                k_extract_f_nom_cal<<<(Pn*N_nom+255)/256, 256>>>(Pn, N_nom, 5, d_FKnom, d_xc, d_wlnom, d_rring, d_Fonly);
+                k_extract_f_nom_cal<<<(Pn*N_nom+255)/256, 256>>>(Pn, N_nom, 5, d_FKnom, d_xc, d_wlnom, d_rring, d_Fonly, d_gpx, d_ir_nat_wl, d_ir_nat_n);
                 CUDA_CHECK(cudaMemcpy(h_Fout, d_Fonly, (size_t)Pn * N_nom * 4, cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_Yout, d_y,     (size_t)Pn * N_nom * 4, cudaMemcpyDeviceToHost));
             }
@@ -2506,14 +2754,25 @@ void run_orbit_hdf5_engine(
     cudaFree(d_Botc); cudaFree(d_BotE); cudaFree(d_Topc); cudaFree(d_TopE);
     cudaFree(d_Raer); cudaFree(d_Taer); cudaFree(d_dRaer); cudaFree(d_dTaer);
     cudaFree(d_rm); cudaFree(d_drzm); cudaFree(d_dram); cudaFree(d_drA_a); cudaFree(d_Ra); cudaFree(d_Ka);
+    if (d_ir_solhr)   cudaFree(d_ir_solhr);
+    if (d_ir_nat_wl)  cudaFree(d_ir_nat_wl);
+    if (d_ir_nat_sol) cudaFree(d_ir_nat_sol);
+    if (d_ir_nat_c0)  cudaFree(d_ir_nat_c0);
+    if (d_ir_nat_n)   cudaFree(d_ir_nat_n);
+    if (d_ir_peak)    cudaFree(d_ir_peak);
+    if (d_ir_cwltc)   cudaFree(d_ir_cwltc);
+    if (d_ir_wlo)     cudaFree(d_ir_wlo);
+    if (d_ir_whi)     cudaFree(d_ir_whi);
+    if (d_ir_cwlic)   cudaFree(d_ir_cwlic);
+    if (d_ir_u16)     cudaFree(d_ir_u16);
     cudaFree(d_rw); cudaFree(d_FKhr); cudaFree(d_FKnom); cudaFree(d_FKtr); cudaFree(d_Fonly);
 }
 #endif // HAVE_HDF5
 
 int main(int argc, char** argv) {
-    std::string in_path, l1b_path, l2_path, cloud_path, met_path, lut_path, out_path, nc_out_path, mode = "warp6", task = "retrieve";
+    std::string in_path, l1b_path, l2_path, cloud_path, met_path, lut_path, isrf_path, out_path, nc_out_path, mode = "warp6", task = "retrieve";
     int max_iter = 6, tile = 256, max_pixels = 0, stokes_dim = 1;
-    bool write_spectra = true, fit_ring = false, fit_shift = true, use_au_scale = true, use_per_px_met = true, test_vector = false;
+    bool write_spectra = true, fit_ring = false, fit_shift = true, use_au_scale = true, use_per_px_met = true, use_row_isrf = true, test_vector = false;
     float cli_tlow = -1.0f, cli_thigh = -1.0f, qa_min = 0.5f, cloud_refl_max = 0.44f;
 
     for (int i = 1; i < argc; ++i) {
@@ -2524,6 +2783,8 @@ int main(int argc, char** argv) {
         else if (a == "--cloud" && i+1 < argc) cloud_path = argv[++i];
         else if (a == "--met" && i+1 < argc) met_path = argv[++i];
         else if (a == "--lut" && i+1 < argc) lut_path = argv[++i];
+        else if (a == "--isrf" && i+1 < argc) isrf_path = argv[++i];
+        else if (a == "--use-row-isrf" && i+1 < argc) use_row_isrf = (atoi(argv[++i]) != 0);
         else if (a == "--out" && i+1 < argc) out_path = argv[++i];
         else if (a == "--nc-out" && i+1 < argc) nc_out_path = argv[++i];
         else if (a == "--mode" && i+1 < argc) mode = argv[++i];
@@ -2608,6 +2869,22 @@ int main(int argc, char** argv) {
                 if (tf) { fclose(tf); lut_path = c; break; }
             }
         }
+        if (use_row_isrf && isrf_path.empty()) {
+            std::string exe_dir = ".";
+            std::string av0(argv[0]);
+            size_t sl = av0.find_last_of("/\\");
+            if (sl != std::string::npos) exe_dir = av0.substr(0, sl);
+            const std::string icands[] = {
+                "cache/band6_isrf_448.bin",
+                exe_dir + "/../cache/band6_isrf_448.bin",
+                exe_dir + "/cache/band6_isrf_448.bin"
+            };
+            for (const auto& c : icands) {
+                FILE* tf = fopen(c.c_str(), "rb");
+                if (tf) { fclose(tf); isrf_path = c; break; }
+            }
+        }
+        if (!use_row_isrf) isrf_path.clear();
         FILE* fout = nullptr;
         if (!out_path.empty()) {
             fout = fopen(out_path.c_str(), "wb");
@@ -2615,16 +2892,16 @@ int main(int argc, char** argv) {
         }
         if (stokes_dim == 3) {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, isrf_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
         } else if (mode == "warp6") {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, isrf_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
         } else if (mode == "balanced8") {
             float tl = (cli_tlow > 0) ? cli_tlow : 2.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 5.0e-4f;
-            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
+            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, lut_path, isrf_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
         } else if (mode == "gold10") {
             float tl = (cli_tlow > 0) ? cli_tlow : 1.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 3.0e-4f;
-            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, lut_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
+            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, lut_path, isrf_path, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
         } else {
             fprintf(stderr, "Unknown --mode '%s'\n", mode.c_str()); if (fout) fclose(fout); return 1;
         }
