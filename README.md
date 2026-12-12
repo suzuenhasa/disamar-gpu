@@ -11,7 +11,10 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 | **O2-A Baseline** (`--stokes 1`, 448-row ESA Band-6 ISRF) | `140,367` clear-sky px | `70.9 s` (`1,980 px/s`) | `73.1 s` | `med χ²/dof = 26.8` (vs `54.8` static ISRF), `med \|ΔALH\| = 0.412 km`, `r = 0.861` vs KNMI L2 |
 | **O2-A + Microphysics** (`--fit-ssa 1 --fit-dz 1`) | `140,367` clear-sky px | `117.1 s` (`1,199 px/s`) | `119.1 s` | 8-state OE; MPLNET lidars: GSFC `+0.13 km` (KNMI `-0.75 km`), App. State `-0.36 km` (KNMI `-0.72 km`); AERONET smoke `r = 0.893` |
 | **Joint O2-A + O2-B** (`--l1b-b5`, `7.30 GB` real BD5+BD6) | `140,367` clear-sky px | `145.9 s` (`962 px/s`) | `153.6 s` | `med χ²/dof: 30.3 → 28.7`; all-orbit `r: 0.865 → 0.891`; veg (`A_760 ≥ 0.25`) `σ_ALH: 104.4 → 54.9 m` (`A_687 = 0.058`); ocean bias `-0.31 → -0.03 km` |
-| **Bi-Layer Aerosol-Above-Cloud** (`--bilayer 1`, experimental) | `115,527` cloudy px processed; **`3,628` UV-gated AAC** (`AAI ≥ 1.5, χ² < 200`) | `151.9 s` (`760 px/s`) | `154.3 s` | Thick-cloud `z_cld` vs ESA `L2__CLOUD`: `r = 0.824` (CAL CTH, `med \|Δ\| = 0.46 km`), `r = 0.863` (CRB); NA edge continuity `r = 0.781` (`med \|Δ\| = 0.85 km`). **Requires UV `AAI` gating** (see Limitations). |
+| **Bi-Layer AAC: `O2-A` alone** (`--bilayer 1`) | `115,527` cloudy px (`3,628` UV-gated `AAI ≥ 1.5`) | `151.9 s` (`760 px/s`) | `154.3 s` | Thick-cloud `z_cld` vs ESA `L2__CLOUD`: `r = 0.839` (`CRB 0.877`, `med \|Δ\| = 0.47 km`); clean-cloud FP `44.5%` (`70.6%` S. Ocean overcast) |
+| **Bi-Layer AAC: `O2-A + O2-B`** (`--bilayer 1 --l1b-b5`) | `115,527` cloudy px (`7.30 GB`) | `363.8 s` (`318 px/s`) | `367.4 s` | Clean-cloud FP `31.5%` (`64.7%` S. Ocean overcast — O2-B alone does not resolve cirrus); tightest NA smoke-edge continuity (`r = 0.625`, `bias = -0.02 km`) |
+| **Bi-Layer AAC: `O2-A + O2-B + UV-in-OE`** (`--uv-bin`) | `115,527` cloudy px (`11.1 GB` BD6+BD5+BD3) | `370.7 s` (`312 px/s`) | `374.3 s` | Clean-cloud FP `12.6%` (`13.1%` S. Ocean overcast, `med AOD = 0.036`); `z_cld` vs ESA `L2__CLOUD`: **`r = 0.936` (`CRB 0.959`, `med \|Δ\| = 0.38 km`)**; free-SSA (`18k` px): `0.5%` global / `0.7%` S. Ocean absorbing FP |
+| **6-Regime GPU Synthetic Identifiability Sweep** (`--osse-sweep 4000`) | `24,000` 3-layer atm × 4 OE configs (`96,000` retrievals) | `313.1 s` (`307 retr/s`) | `313.1 s` | Maps detection TP, clean/cirrus FP, `(AOD, Δz)` identifiability phase space, and 3-layer cirrus bias across all 6 regimes and 4 configurations |
 | **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
 ---
@@ -135,7 +138,49 @@ python3 validate_bilayer_aac.py \
 
 ![Bi-Layer Aerosol-Above-Cloud Validation and Clean-Cloud Null Test](assets/bilayer_aac_validation.png)
 
-### 5. Standalone Pure-L1B Mode and 3-Stokes Polarized RT
+### 5. Four-Configuration Bi-Layer AAC Comparison on Real Orbit 39588 (`115,527` Pixel-Matched Cloudy Pixels)
+
+Compares `O2-A` alone (C1), `O2-A + UV AAI` post-gating (C2), coupled `O2-A + O2-B` (C3), and direct `O2-A + O2-B + UV (354–388 nm)` inside Optimal Estimation (C4, using real `L1B_RA_BD3` + `L1B_IR_UVN`):
+
+```bash
+# Extract 5 calibrated sun-normalized UV channels (354, 367, 374, 380, 388 nm) from RA_BD3 + IR_UVN
+python3 extract_uv_band3.py \
+  /path/to/S5P_OFFL_L1B_RA_BD3_*.nc \
+  /path/to/S5P_OFFL_L1B_IR_UVN_*.nc \
+  cache/orbit39588_uv5.bin \
+  /path/to/S5P_OFFL_L1B_RA_BD6_*.nc
+
+# Config 3: O2-A + O2-B bi-layer
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --l2 /path/to/AER_LH.nc \
+  --met data/orbit_met.metbin --bilayer 1 --tile 128 --max-pixels 160000 --write-spectra 0 \
+  --nc-out out/orbit_bl_c3_o2ab.nc
+
+# Config 4: O2-A + O2-B + UV directly inside OE (add --fit-uv-ssa 1 to retrieve SSA_388 freely)
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --uv-bin cache/orbit39588_uv5.bin \
+  --l2 /path/to/AER_LH.nc --met data/orbit_met.metbin --bilayer 1 --tile 128 --max-pixels 160000 --write-spectra 0 \
+  --nc-out out/orbit_bl_c4_o2ab_uv.nc
+
+python3 validate_4config_real.py \
+  out/orbit_o2a.nc out/orbit_bilayer.nc out/orbit_bl_c3_o2ab.nc out/orbit_bl_c4_o2ab_uv.nc \
+  /path/to/S5P_OFFL_L2__CLOUD_*.nc /path/to/S5P_OFFL_L2__AER_AI_*.nc \
+  out/orbit39588_4config_aac.png
+```
+
+![Real Orbit 39588 Four-Configuration Bi-Layer AAC Comparison](assets/orbit39588_4config_aac.png)
+
+### 6. Six-Regime GPU Synthetic Identifiability Sweep (`96,000` Full 3-Layer OE Retrievals in `313 s`)
+
+Generates `24,000` 3-layer atmospheres (`4,000` per regime across single water cloud, water cloud + cirrus, smoke, mineral dust, nonabsorbing aerosol, and 3-layer cloud + cirrus + smoke) using species-specific phase functions (`g_cld = 0.85`, `g_cir = 0.78`, `g_dust = 0.74`, `g_smoke = 0.70`) and TROPOMI SNR noise, then evaluates all retrieval configurations on the exact same noisy spectra:
+
+```bash
+mkdir -p out/osse_identifiability
+./bin/disamar-swath-gpu --osse-sweep 4000 --tile 128 --osse-out out/osse_identifiability/osse_sweep_24k.bin
+python3 plot_osse_identifiability.py out/osse_identifiability/osse_sweep_24k.bin out/osse_6regime_identifiability.png
+```
+
+![Six-Regime GPU Synthetic Identifiability Sweep](assets/osse_6regime_identifiability.png)
+
+### 7. Standalone Pure-L1B Mode and 3-Stokes Polarized RT
 
 ```bash
 # Omit --l2 to screen clouds and sunglint directly from Band-6 L1B radiances
@@ -150,7 +195,7 @@ python3 validate_bilayer_aac.py \
 
 ## Known Limitations & Scope
 
-- **Bi-layer AAC requires independent UV absorbing-aerosol gating:** Running `--bilayer 1` on `115,527` cloudy pixels produces numerical output everywhere, but an O2-A-only two-layer forward model cannot separate an elevated smoke layer from multi-layer or geometrically thick clouds. On clean clouds (`AAI ≤ 0.0`, `N = 87,206`), `44.5%` return `AOD ≥ 0.5` (`80.4%` over Southern Ocean frontal clouds). Restricting to UV-confirmed absorbing aerosol (`S5P_OFFL_L2__AER_AI ≥ 1.5`, `χ² < 200`) leaves `3,628` valid AAC detections on Orbit 39588 (`2,510` over North America).
+- **Bi-layer AAC degeneracy and UV-in-OE trade-offs:** Both the real Orbit 39588 study (`115,527` cloudy pixels) and the `96,000`-retrieval synthetic sweep confirm that `O2-A` alone (`44.5%` real clean-cloud FP, `82.5%` synthetic cirrus FP) and `O2-A + O2-B` (`31.5%` real clean-cloud FP, `73.3%` synthetic cirrus FP) cannot separate multi-layer/cirrus clouds from elevated aerosol. Coupling UV (`354–388 nm`) directly into OE suppresses clean/cirrus false positives (`12.6%` real global / `13.1%` S. Ocean overcast; `13.9%` synthetic cirrus fixed-SSA, `3.8%` free-SSA) and improves cloud-height correlation vs ESA `L2__CLOUD` to `r = 0.936` (`CRB 0.959`). However, fixing `SSA_388 = 0.87` under a plane-parallel overcast (`cf = 1`) model underestimates smoke `AOD` and degrades smoke-edge height correlation on real partly cloudy scenes (`r = 0.218` vs `0.625` for UV-gated `O2-A + O2-B`), and nonabsorbing elevated aerosol remains degenerate with thin cirrus (`SSA_388 ≈ 0.98–0.99`). Adding explicit sub-pixel cloud fraction `cf` alongside free `SSA_388` is the next step for operational 3-band AAC retrievals.
 - **O2-B chlorophyll fluorescence (SIF) over peak-summer vegetation:** In the joint O2-A + O2-B retrieval, dark-ocean (`-0.025 km`) and moderate-albedo (`-0.025 km`) biases are near zero, whereas dense June vegetation (`A_760 ≥ 0.25`) shows a `+0.3–0.4 km` upward ALH shift relative to O2-A-only (e.g. GSFC `+0.57 km` vs `+0.15 km` O2-A-only), consistent with unmodeled 687 nm solar-induced chlorophyll fluorescence filling in the O2-B core.
 - **Aerosol microphysics & single-orbit validation:** The default aerosol model uses a single-mode Henyey–Greenstein phase function (`g = 0.70`, `SSA = 0.95` unless `--fit-ssa 1` is enabled) and scalar RT (`--stokes 1` default; `--stokes 3` available). Quantitative validation so far covers Orbit 39588 (`2025-06-03`) against KNMI L2, ESA `L2__CLOUD`, ESA `L2__AER_AI`, 3 NASA MPLNET lidars, and 43 AERONET stations; direct spaceborne lidar curtain validation of cloudy AAC profiles awaits EarthCARE ATLID `.h5` data.
 
@@ -169,6 +214,8 @@ python3 validate_bilayer_aac.py \
 | `--fit-ssa` / `--fit-dz` | `0` / `0` | Jointly retrieve per-pixel aerosol single-scattering albedo (`SSA`) and geometric thickness (`Δz`) |
 | `--bilayer` | `0` | `1` = bi-layer aerosol-above-cloud retrieval on cloudy pixels (`z_aer, AOD, z_cld, COD`); requires UV `AAI` gating for AAC interpretation |
 | `--l1b-b5` | *(none)* | Path to same-orbit `S5P_OFFL_L1B_RA_BD5_*.nc` for coupled O2-A (760 nm) + O2-B (687 nm) retrieval |
+| `--uv-bin` / `--fit-uv-ssa` | *(none)* / `0` | Pre-extracted 5-channel Band-3 UV binary (`extract_uv_band3.py`) for direct UV-in-OE (`--uv-ssa 0.87`, `--uv-aae 2.0`, `--fit-uv-ssa 1` to retrieve `SSA_388`) |
+| `--osse-sweep` / `--osse-out` | `0` / *(auto)* | Run 6-regime 3-layer GPU synthetic identifiability sweep (`N` atmospheres per regime × 6 regimes × 4 GPU OE configs) |
 | `--use-row-isrf` | `1` | `1` = 448-row ESA CKD ISRF on native optical-smile detector wavelengths (`cache/band6_isrf_448.bin`, `cache/band5_isrf_448.bin`) |
 | `--tile` | `256` | Pixels per GPU tile (`64` for `--stokes 3`, `128` for `--bilayer 1`) |
 | `--max-pixels` | `0` | `0` = full orbit; set e.g. `2000` for a quick test |

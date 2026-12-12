@@ -97,7 +97,7 @@ __global__ void k_all_wl_base_bilayer(
     const float* __restrict__ ray_beta2, const float* __restrict__ wl_hr_nm,
     const float* __restrict__ sza_deg, const float* __restrict__ vza_deg, const float* __restrict__ raa_deg,
     float* __restrict__ r_base_out, float* __restrict__ dr_dza_out, float* __restrict__ dr_da_out, float* __restrict__ dr_dA_out,
-    float* __restrict__ dr_dzc_out, float* __restrict__ dr_dc_out)
+    float* __restrict__ dr_dzc_out, float* __restrict__ dr_dc_out, float wl_ref_nm = 764.0f)
 {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)n_act * N_hr) return;
@@ -106,7 +106,7 @@ __global__ void k_all_wl_base_bilayer(
 
     const float z_aer = state_x[p*NX+0], ln_aod = state_x[p*NX+1], aod = expf(ln_aod);
     const float z_cld = state_x[p*NX+6], ln_cod = state_x[p*NX+7], cod = expf(ln_cod);
-    const float wl_n  = (wl_hr_nm[wl] - 764.0f) / 6.0f;
+    const float wl_n  = (wl_hr_nm[wl] - wl_ref_nm) / 6.0f;
     const float alb   = fminf(0.99f, fmaxf(0.001f, state_x[p*NX+2] + state_x[p*NX+3] * wl_n));
 
     const float mu0 = fmaxf(1e-4f, cosf(sza_deg[p]*DEG2RAD)), muv = fmaxf(1e-4f, cosf(vza_deg[p]*DEG2RAD));
@@ -244,7 +244,7 @@ __global__ void k_assemble_anchor_bilayer(
     int* __restrict__ bl_bounds_out, int* __restrict__ bl_act_out,
     float* __restrict__ alb_anc, float* __restrict__ tms_anc,
     float* __restrict__ dtms_dza_anc, float* __restrict__ dtms_da_anc,
-    float* __restrict__ dtms_dzc_anc, float* __restrict__ dtms_dc_anc)
+    float* __restrict__ dtms_dzc_anc, float* __restrict__ dtms_dc_anc, float wl_ref_nm = 764.0f)
 {
     int idx = blockIdx.x*blockDim.x + threadIdx.x;
     if (idx >= n_act*N_ANC) return;
@@ -252,7 +252,7 @@ __global__ void k_assemble_anchor_bilayer(
 
     const float z_aer = state_x[p*NX+0], aod = expf(state_x[p*NX+1]);
     const float z_cld = state_x[p*NX+6], cod = expf(state_x[p*NX+7]);
-    const float wl_n = (wl_hr_nm[wl] - 764.0f)/6.0f;
+    const float wl_n = (wl_hr_nm[wl] - wl_ref_nm)/6.0f;
     alb_anc[pa] = fminf(0.99f, fmaxf(0.001f, state_x[p*NX+2] + state_x[p*NX+3]*wl_n));
 
     float wa[N_LAY], dwa[N_LAY], wc[N_LAY], dwc[N_LAY], dm[N_LAY];
