@@ -42,8 +42,10 @@ Sentinel-5P TROPOMI granules are available from the [Copernicus Data Space Ecosy
 2. Download **Level-1B `RA_BD6`** (`S5P_OFFL_L1B_RA_BD6_*.nc`, ~3.6 GB).
 3. Optional companion files for the same orbit:
    - **Level-1B `RA_BD5`** (`S5P_OFFL_L1B_RA_BD5_*.nc`, ~3.6 GB) for joint O2-A + O2-B retrieval (`--l1b-b5`).
+   - **Level-1B `RA_BD3`** (`S5P_OFFL_L1B_RA_BD3_*.nc`, ~3.8 GB) and same-day **Level-1B `IR_UVN`** (`S5P_OFFL_L1B_IR_UVN_*.nc`, ~12 MB) for extracting the 5 calibrated UV channels (`extract_uv_band3.py`) used by direct UV-in-OE (`--uv-bin`).
    - **Level-2 `AER_LH`** (`S5P_OFFL_L2__AER_LH_*.nc`, ~100 MB) for paired KNMI L2 comparison (omit `--l2` for standalone pure-L1B mode).
    - **Level-2 `CLOUD`** and **Level-2 `AER_AI`** for external cloud masking and bi-layer AAC UV gating/validation.
+   - *(Note: the 6-regime synthetic identifiability sweep `--osse-sweep` requires no Sentinel-5P downloads and runs directly from the bundled static tables in `cache/`.)*
 4. Optional synoptic ECMWF/IFS temperature and pressure grid:
    ```bash
    python3 fetch_met.py --date 2025-06-03 --hour 18 --out data/orbit_met.metbin
