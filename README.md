@@ -254,3 +254,9 @@ python3 plot_4experiments.py assets/limitations_4experiments.png
 | `--use-row-isrf` | `1` | `1` = 448-row ESA CKD ISRF on native optical-smile detector wavelengths (`cache/band6_isrf_448.bin`, `cache/band5_isrf_448.bin`) |
 | `--tile` | `256` | Pixels per GPU tile (`64` for `--stokes 3`, `128` for `--bilayer 1`) |
 | `--max-pixels` | `0` | `0` = full orbit; set e.g. `2000` for a quick test |
+
+---
+
+## License & Attributions
+
+Code is licensed under the [MIT License](LICENSE). Bundled calibration/auxiliary tables and validation data attributions (including Copernicus Sentinel-5P *"Contains modified Copernicus Sentinel data [2025]"*, KNMI DISAMAR provenance, HITRAN, Open-Meteo/ECMWF CC BY 4.0, and Natural Earth Public Domain) are detailed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
