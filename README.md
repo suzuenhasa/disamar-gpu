@@ -13,7 +13,11 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 | **Joint O2-A + O2-B** (`--l1b-b5`, `7.30 GB` real BD5+BD6) | `140,367` clear-sky px | `145.9 s` (`962 px/s`) | `153.6 s` | `med χ²/dof: 30.3 → 28.7`; all-orbit `r: 0.865 → 0.891`; veg (`A_760 ≥ 0.25`) `σ_ALH: 104.4 → 54.9 m` (`A_687 = 0.058`); ocean bias `-0.31 → -0.03 km` |
 | **Bi-Layer AAC: `O2-A` alone** (`--bilayer 1`) | `115,527` cloudy px (`3,628` UV-gated `AAI ≥ 1.5`) | `151.9 s` (`760 px/s`) | `154.3 s` | Thick-cloud `z_cld` vs ESA `L2__CLOUD`: `r = 0.839` (`CRB 0.877`, `med \|Δ\| = 0.47 km`); clean-cloud FP `44.5%` (`70.6%` S. Ocean overcast) |
 | **Bi-Layer AAC: `O2-A + O2-B`** (`--bilayer 1 --l1b-b5`) | `115,527` cloudy px (`7.30 GB`) | `363.8 s` (`318 px/s`) | `367.4 s` | Clean-cloud FP `31.5%` (`64.7%` S. Ocean overcast — O2-B alone does not resolve cirrus); tightest NA smoke-edge continuity (`r = 0.625`, `bias = -0.02 km`) |
-| **Bi-Layer AAC: `O2-A + O2-B + UV-in-OE`** (`--uv-bin`) | `115,527` cloudy px (`11.1 GB` BD6+BD5+BD3) | `370.7 s` (`312 px/s`) | `374.3 s` | Clean-cloud FP `12.6%` (`13.1%` S. Ocean overcast, `med AOD = 0.036`); `z_cld` vs ESA `L2__CLOUD`: **`r = 0.936` (`CRB 0.959`, `med \|Δ\| = 0.38 km`)**; free-SSA (`18k` px): `0.5%` global / `0.7%` S. Ocean absorbing FP |
+| **Bi-Layer AAC: `O2-A + O2-B + UV-in-OE`** (`--uv-bin`) | `115,527` cloudy px (`11.1 GB` BD6+BD5+BD3) | `370.7 s` (`312 px/s`) | `374.3 s` | Clean-cloud FP `12.6%` (`12.7%` S. Ocean overcast, `med AOD = 0.036`); `z_cld` vs ESA `L2__CLOUD`: **`r = 0.936` (`CRB 0.959`, `med \|Δ\| = 0.38 km`)** |
+| **Bi-Layer AAC: `C4-IPA` (`--fit-cf 1 --fit-uv-ssa 1`)** | `115,527` cloudy px (`11.1 GB`) | `757.1 s` (`153 px/s`) | `760.9 s` | `med χ²/dof: 731 → 253` (`2.9×`); absorbing clean-cloud FP **`0.7%`** global / **`0.4%`** S. Ocean (`SSA_388 = 0.980` vs `0.889` smoke); partly-cloudy NA smoke-edge `r: 0.22 → 0.48`, bias `+0.44 → -0.11 km` |
+| **Joint O2-A + O2-B + SIF** (`--fit-sif 2`) | `140,367` clear-sky px (`7.30 GB`) | `216.4 s` (`649 px/s`) | `219.6 s` | `med χ²/dof: 28.6 → 15.6`; ocean-referenced `ΔSIF_687` flips `+1.58 → +0.29 mW` (NH) and `+0.89 → +1.53 mW` (SH) between June 3 and Jan 20 |
+| **Mie vs. HG Phase Test** (`--phase mie_smoke\|mie_dust`) | `140,367` clear-sky px (`3.68 GB`) | `90.3 / 97.2 s` | `92.5 / 99.5 s` | `HG` (`χ² = 30.3, r = 0.865`) ≈ `Mie smoke` (`χ² = 31.9, r = 0.867`; NA smoke `r: 0.895 → 0.899`); spherical `Mie dust` glory degrades (`χ² = 47.7, r = 0.837`) |
+| **Unseen Winter Orbit 37687** (`2025-01-20`, `--qa-min 0.3`) | `32,680` clear-sky px (`d_AU = 0.984`) | `21.4 / 40.8 s` | `28.0 / 47.8 s` | `O2-A` vs KNMI `r = 0.890`; NH winter land (`25–55°N`) `O2-A → O2-A+O2-B`: `r = 0.393 → 0.739`, `χ²: 137 → 81` |
 | **6-Regime GPU Synthetic Identifiability Sweep** (`--osse-sweep 4000`) | `24,000` 3-layer atm × 4 OE configs (`96,000` retrievals) | `313.1 s` (`307 retr/s`) | `313.1 s` | Maps detection TP, clean/cirrus FP, `(AOD, Δz)` identifiability phase space, and 3-layer cirrus bias across all 6 regimes and 4 configurations |
 | **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
@@ -182,7 +186,34 @@ python3 plot_osse_identifiability.py out/osse_identifiability/osse_sweep_24k.bin
 
 ![Six-Regime GPU Synthetic Identifiability Sweep](assets/osse_6regime_identifiability.png)
 
-### 7. Standalone Pure-L1B Mode and 3-Stokes Polarized RT
+### 7. Follow-Up Physics & Generalization Experiments (SIF, IPA `cf`, Mie vs. HG, Winter Orbit)
+
+```bash
+# Exp 1: Joint O2-A + O2-B + Chlorophyll Fluorescence (SIF_687 + SIF_760 + quadratic red-edge A2_B)
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --l2 /path/to/AER_LH.nc \
+  --met data/orbit_met.metbin --fit-sif 2 --tile 256 --write-spectra 0 \
+  --nc-out out/exp1_sif/orbit39588_o2ab_sif2_a2b.nc
+
+# Exp 2: Sub-pixel cloud fraction IPA + free SSA_388 on 115,527 cloudy pixels
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --uv-bin cache/orbit39588_uv5.bin \
+  --l2 /path/to/AER_LH.nc --met data/orbit_met.metbin --bilayer 1 --fit-cf 1 --fit-uv-ssa 1 \
+  --tile 128 --max-pixels 160000 --write-spectra 0 --nc-out out/exp2_ipacf/orbit39588_bl_c4_ipacf_ssa.nc
+
+# Exp 3: Exact Bohren-Huffman Mie phase function A/B test (--phase hg | mie_smoke | mie_dust)
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l2 /path/to/AER_LH.nc --met data/orbit_met.metbin \
+  --phase mie_smoke --tile 256 --write-spectra 0 --nc-out out/exp3_mie/orbit39588_mie_smoke.nc
+
+# Exp 4: Independent winter orbit (e.g. Orbit 37687, 2025-01-20, same longitude track)
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6_37687.nc --l1b-b5 /path/to/RA_BD5_37687.nc \
+  --l2 /path/to/AER_LH_37687.nc --met data/orbit37687_met_20250120T18Z.metbin --qa-min 0.3 \
+  --fit-sif 2 --tile 256 --write-spectra 0 --nc-out out/exp4_winter/orbit37687_o2ab_sif.nc
+
+python3 plot_4experiments.py assets/limitations_4experiments.png
+```
+
+![Four Follow-Up Physics and Generalization Experiments](assets/limitations_4experiments.png)
+
+### 8. Standalone Pure-L1B Mode and 3-Stokes Polarized RT
 
 ```bash
 # Omit --l2 to screen clouds and sunglint directly from Band-6 L1B radiances
@@ -197,9 +228,9 @@ python3 plot_osse_identifiability.py out/osse_identifiability/osse_sweep_24k.bin
 
 ## Known Limitations & Scope
 
-- **Bi-layer AAC degeneracy and UV-in-OE trade-offs:** Both the real Orbit 39588 study (`115,527` cloudy pixels) and the `96,000`-retrieval synthetic sweep confirm that `O2-A` alone (`44.5%` real clean-cloud FP, `82.5%` synthetic cirrus FP) and `O2-A + O2-B` (`31.5%` real clean-cloud FP, `73.3%` synthetic cirrus FP) cannot separate multi-layer/cirrus clouds from elevated aerosol. Coupling UV (`354–388 nm`) directly into OE suppresses clean/cirrus false positives (`12.6%` real global / `13.1%` S. Ocean overcast; `13.9%` synthetic cirrus fixed-SSA, `3.8%` free-SSA) and improves cloud-height correlation vs ESA `L2__CLOUD` to `r = 0.936` (`CRB 0.959`). However, fixing `SSA_388 = 0.87` under a plane-parallel overcast (`cf = 1`) model underestimates smoke `AOD` and degrades smoke-edge height correlation on real partly cloudy scenes (`r = 0.218` vs `0.625` for UV-gated `O2-A + O2-B`), and nonabsorbing elevated aerosol remains degenerate with thin cirrus (`SSA_388 ≈ 0.98–0.99`). Adding explicit sub-pixel cloud fraction `cf` alongside free `SSA_388` is the next step for operational 3-band AAC retrievals.
-- **O2-B chlorophyll fluorescence (SIF) over peak-summer vegetation:** In the joint O2-A + O2-B retrieval, dark-ocean (`-0.025 km`) and moderate-albedo (`-0.025 km`) biases are near zero, whereas dense June vegetation (`A_760 ≥ 0.25`) shows a `+0.3–0.4 km` upward ALH shift relative to O2-A-only (e.g. GSFC `+0.57 km` vs `+0.15 km` O2-A-only), consistent with unmodeled 687 nm solar-induced chlorophyll fluorescence filling in the O2-B core.
-- **Aerosol microphysics & single-orbit validation:** The default aerosol model uses a single-mode Henyey–Greenstein phase function (`g = 0.70`, `SSA = 0.95` unless `--fit-ssa 1` is enabled) and scalar RT (`--stokes 1` default; `--stokes 3` available). Quantitative validation so far covers Orbit 39588 (`2025-06-03`) against KNMI L2, ESA `L2__CLOUD`, ESA `L2__AER_AI`, 3 NASA MPLNET lidars, and 43 AERONET stations; direct spaceborne lidar curtain validation of cloudy AAC profiles awaits EarthCARE ATLID `.h5` data.
+- **Bi-layer AAC degeneracy and IPA `cf + SSA` trade-offs:** Both the real Orbit 39588 study (`115,527` cloudy pixels) and the `96,000`-retrieval synthetic sweep confirm that `O2-A` alone (`44.5%` real clean-cloud FP, `82.5%` synthetic cirrus FP) and `O2-A + O2-B` (`31.5%` real clean-cloud FP, `73.3%` synthetic cirrus FP) cannot separate multi-layer/cirrus clouds from elevated aerosol. Coupling UV (`354–388 nm`) directly into OE with Independent Pixel Approximation sub-pixel cloud fraction (`--fit-cf 1`) and free `SSA_388` (`--fit-uv-ssa 1`) cuts spectral `med χ²/dof` nearly 3× (`731 → 253`), suppresses clean-cloud absorbing false positives to `0.7%` globally / `0.4%` Southern Ocean overcast (`SSA_388 = 0.980` vs `0.889` on Canadian smoke), removes the North American smoke-edge height bias (`+0.44 → -0.11 km`), and lifts partly cloudy (`0.3 ≤ cf ≤ 0.8`) smoke-edge correlation from `r = 0.22` to `0.48`. Two fundamental constraints remain: pure-L1B `cf` trades off mildly with `COD` (`med cf_r = 0.77` vs ESA `0.54` on partly cloudy edges) without a sub-km imager prior, and nonabsorbing elevated aerosol remains degenerate with thin cirrus (`SSA_388 ≈ 0.98–0.99`).
+- **O2-B chlorophyll fluorescence (`SIF`) and spectroscopy baseline:** Jointly fitting `SIF_687 + SIF_760 + A2_B` (`--fit-sif 2`) slashes dual-band `med χ²/dof` nearly in half (`28.6 → 15.6`) and captures a clean hemispheric seasonal flip on the same longitude track between June 3 (Orbit 39588) and January 20 (Orbit 37687) once referenced to the zero-SIF ocean baseline (`NH 25–55°N`: `+1.58 → +0.29 mW`; `SH -45..-10°N`: `+0.89 → +1.53 mW`). However, raw unreferenced `SIF` exhibits a `-2.7` to `-3.3 mW` negative offset even over dark oceans, indicating a `~2%` systematic O2-core depth residual (consistent with unmodeled O2 line-mixing / CIA or ISRF-wing effects) that prevents raw O2-band SIF from removing vegetation ALH shifts without a Fraunhofer-line or ocean-baselined spectroscopy calibration.
+- **Aerosol microphysics & spaceborne lidar validation:** Testing exact Bohren–Huffman Mie phase functions (`--phase mie_smoke | mie_dust`) on all `140,367` Orbit 39588 pixels confirms Sanders et al. (2015): smooth Henyey–Greenstein (`g = 0.70`, `χ² = 30.3, r = 0.865`) matches fine-mode Mie smoke globally (`χ² = 31.9, r = 0.867`; smoke `r: 0.895 → 0.899`), whereas spherical coarse-dust Mie degrades strongly (`χ² = 47.7`, GSFC `-2.85 km`) due to its unphysical spherical glory (`P(180°) = 1.14`). Quantitative multi-orbit validation now spans June 3 summer Orbit 39588 (`140,367` clear / `115,527` cloudy px) and January 20 winter Orbit 37687 (`32,680` px, `r = 0.890` vs KNMI) plus 3 NASA MPLNET lidars and 43 AERONET stations. Direct EarthCARE ATLID laser-curtain validation over Orbit 39588's Canadian smoke plume (exact co-located granule `ECA_EXBA_ATL_EBD_2A_20250603T203830Z_..._05771D` discovered via ESA MAAP STAC) awaits EO Sign-In `.h5` access.
 
 ---
 
@@ -216,7 +247,9 @@ python3 plot_osse_identifiability.py out/osse_identifiability/osse_sweep_24k.bin
 | `--fit-ssa` / `--fit-dz` | `0` / `0` | Jointly retrieve per-pixel aerosol single-scattering albedo (`SSA`) and geometric thickness (`Δz`) |
 | `--bilayer` | `0` | `1` = bi-layer aerosol-above-cloud retrieval on cloudy pixels (`z_aer, AOD, z_cld, COD`); requires UV `AAI` gating for AAC interpretation |
 | `--l1b-b5` | *(none)* | Path to same-orbit `S5P_OFFL_L1B_RA_BD5_*.nc` for coupled O2-A (760 nm) + O2-B (687 nm) retrieval |
-| `--uv-bin` / `--fit-uv-ssa` | *(none)* / `0` | Pre-extracted 5-channel Band-3 UV binary (`extract_uv_band3.py`) for direct UV-in-OE (`--uv-ssa 0.87`, `--uv-aae 2.0`, `--fit-uv-ssa 1` to retrieve `SSA_388`) |
+| `--uv-bin` / `--fit-uv-ssa` / `--fit-cf` | *(none)* / `0` / `0` | Pre-extracted 5-channel Band-3 UV binary (`extract_uv_band3.py`) for direct UV-in-OE (`--fit-uv-ssa 1` for free `SSA_388`, `--fit-cf 1` for IPA sub-pixel cloud fraction) |
+| `--fit-sif` | `0` | `1` = retrieve `SIF_687` + `A2_B` in dual-band O2-B; `2` = retrieve `SIF_687` + `SIF_760` + `A2_B` jointly |
+| `--phase` | `hg` | Aerosol scattering phase function: `hg` (Henyey–Greenstein `g = 0.70`), `mie_smoke` (fine-mode Mie `g = 0.625`), `mie_dust` (coarse-mode Mie `g = 0.718`) |
 | `--osse-sweep` / `--osse-out` | `0` / *(auto)* | Run 6-regime 3-layer GPU synthetic identifiability sweep (`N` atmospheres per regime × 6 regimes × 4 GPU OE configs) |
 | `--use-row-isrf` | `1` | `1` = 448-row ESA CKD ISRF on native optical-smile detector wavelengths (`cache/band6_isrf_448.bin`, `cache/band5_isrf_448.bin`) |
 | `--tile` | `256` | Pixels per GPU tile (`64` for `--stokes 3`, `128` for `--bilayer 1`) |

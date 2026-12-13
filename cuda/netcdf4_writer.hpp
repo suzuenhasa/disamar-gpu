@@ -46,6 +46,8 @@ struct PixelResultRecord {
     float z_amsl_km, z_agl_km, aod, A0, A1, c_rrs, dl_nm;
     float aer_ssa, aer_dz_km;
     float cld_amsl_km, cld_cod;
+    float cld_cf;
+    float sif_687_mw, sif_760_mw;
     float chi2_dof;
     int32_t n_iter;
     float sig_alh_km, sig_aod, sig_A0, sig_A1;
@@ -188,8 +190,10 @@ inline bool write_cf_netcdf4(
     std::vector<float> v_dfs(N2, NC_FILL_F32), v_akalh(N2, NC_FILL_F32), v_akaod(N2, NC_FILL_F32);
     std::vector<float> v_dl(N2, NC_FILL_F32), v_opalh(N2, NC_FILL_F32);
     std::vector<float> v_ssa(N2, NC_FILL_F32), v_dz(N2, NC_FILL_F32);
-    std::vector<float> v_cldh(N2, NC_FILL_F32), v_cod(N2, NC_FILL_F32);
+    std::vector<float> v_cldh(N2, NC_FILL_F32), v_cod(N2, NC_FILL_F32), v_cf(N2, NC_FILL_F32);
+    std::vector<float> v_sif687(N2, NC_FILL_F32), v_sif760(N2, NC_FILL_F32);
     std::vector<uint32_t> v_pqf(N2, 0u);
+    bool any_sif = false, any_cf = false;
 
     for (const auto& r : recs) {
         if (r.scanline < 0 || r.scanline >= n_scan || r.gpx < 0 || r.gpx >= n_gpx) continue;
@@ -217,7 +221,10 @@ inline bool write_cf_netcdf4(
         if (bilayer_mode) {
             v_cldh[k] = r.cld_amsl_km * 1000.0f;
             v_cod[k]  = r.cld_cod;
+            if (std::isfinite(r.cld_cf) && r.cld_cf > 0.0f && r.cld_cf <= 1.05f) { v_cf[k] = r.cld_cf; any_cf = true; }
         }
+        if (std::isfinite(r.sif_687_mw) && fabsf(r.sif_687_mw) < 1e4f) { v_sif687[k] = r.sif_687_mw; any_sif = true; }
+        if (std::isfinite(r.sif_760_mw) && fabsf(r.sif_760_mw) < 1e4f) { v_sif760[k] = r.sif_760_mw; any_sif = true; }
         if (std::isfinite(r.op_alh_km) && r.op_alh_km > 0.0f) v_opalh[k] = r.op_alh_km * 1000.0f;
         v_pqf[k]     = r.pqf;
     }
@@ -246,6 +253,13 @@ inline bool write_cf_netcdf4(
     if (bilayer_mode) {
         write_3d_f32(g_det, "cloud_mid_height",        n_scan, n_gpx, v_cldh, d_time, d_scan, d_gpx, "m", "Retrieved underlying cloud deck mid-height AMSL (Bi-Layer AAC mode)");
         write_3d_f32(g_det, "cloud_optical_thickness", n_scan, n_gpx, v_cod,  d_time, d_scan, d_gpx, "1", "Retrieved underlying cloud optical depth at 760 nm (Bi-Layer AAC mode)");
+        if (any_cf) {
+            write_3d_f32(g_det, "cloud_fraction",      n_scan, n_gpx, v_cf,   d_time, d_scan, d_gpx, "1", "Retrieved effective sub-pixel cloud fraction (IPA Bi-Layer AAC mode)");
+        }
+    }
+    if (any_sif) {
+        write_3d_f32(g_det, "sif_687_mw", n_scan, n_gpx, v_sif687, d_time, d_scan, d_gpx, "mW m-2 sr-1 nm-1", "Retrieved red solar-induced chlorophyll fluorescence at 687 nm (O2-B)");
+        write_3d_f32(g_det, "sif_760_mw", n_scan, n_gpx, v_sif760, d_time, d_scan, d_gpx, "mW m-2 sr-1 nm-1", "Retrieved far-red solar-induced chlorophyll fluorescence at 758 nm (O2-A)");
     }
     write_3d_f32(g_det, "reference_knmi_alh",                n_scan, n_gpx, v_opalh, d_time, d_scan, d_gpx, "m",  "Co-located operational KNMI L2 ALH (when --l2 supplied)");
     write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt");

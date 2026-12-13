@@ -866,14 +866,14 @@ static void run_osse_identifiability_sweep(
             CUDA_CHECK(cudaMemcpy(d_ic,  hic0.data(), Pn * 4, cudaMemcpyHostToDevice));
 
             k_init_bilayer_from_y<<<(Pn+63)/64, 64>>>(Pn, N_nom_A, d_y_A, d_se_A, d_wlnom_A, nullptr, nullptr, nullptr, d_xc, d_xp);
-            k_init_bl_multiband<<<(Pn+63)/64, 64>>>(Pn, use_uv, uv_ssa_prior, d_xc, d_xp);
+            k_init_bl_multiband<<<(Pn+63)/64, 64>>>(Pn, use_uv, false, uv_ssa_prior, nullptr, nullptr, nullptr, d_xc, d_xp);
 
             int n_act = Pn;
             k_pack_bl_b6<<<(n_act+63)/64, 64>>>(n_act, d_al, d_xc, d_xb);
             eval_bl_band(0, n_act, true, d_xb, d_FKtr_A);
             k_scatter_fk_nom<<<(n_act*7*N_nom_A+255)/256, 256>>>(n_act, N_nom_A, 7, d_al, d_FKtr_A, d_FKnom_A);
             if (use_b5) {
-                k_pack_bl_b5<<<(n_act+63)/64, 64>>>(n_act, d_al, d_xc, ln_aod_b5_shift, use_uv, d_xb);
+                k_pack_bl_b5<<<(n_act+63)/64, 64>>>(n_act, d_al, d_xc, ln_aod_b5_shift, use_uv, false, d_xb);
                 eval_bl_band(1, n_act, true, d_xb, d_FKtr_B);
                 k_scatter_fk_nom<<<(n_act*7*N_nom_B+255)/256, 256>>>(n_act, N_nom_B, 7, d_al, d_FKtr_B, d_FKnom_B);
             }
@@ -888,7 +888,7 @@ static void run_osse_identifiability_sweep(
                 k_pack_bl_b6<<<(n_act+63)/64, 64>>>(n_act, d_al, d_xt, d_xb);
                 eval_bl_band(0, n_act, nj, d_xb, d_FKtr_A);
                 if (use_b5) {
-                    k_pack_bl_b5<<<(n_act+63)/64, 64>>>(n_act, d_al, d_xt, ln_aod_b5_shift, use_uv, d_xb);
+                    k_pack_bl_b5<<<(n_act+63)/64, 64>>>(n_act, d_al, d_xt, ln_aod_b5_shift, use_uv, false, d_xb);
                     eval_bl_band(1, n_act, nj, d_xb, d_FKtr_B);
                 }
                 if (use_uv) {
