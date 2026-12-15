@@ -10,4 +10,7 @@ __pycache__/
 *.h5
 cache/ne_110m_*.geojson
 cache/*_uv5.bin
+cache/*.surfmap
+viz/data/
+viz/bubbles_data/
 data/validation/

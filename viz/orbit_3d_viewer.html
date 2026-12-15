@@ -1,0 +1,941 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DISAMAR-GPU 3D Atmospheric Layer Explorer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #050810; color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    user-select: none;
+  }
+  #canvas-wrap { position: fixed; inset: 0; }
+
+  /* Glassmorphism HUD Sidebar */
+  #panel {
+    position: fixed; top: 14px; left: 14px; bottom: 14px; width: 325px;
+    background: rgba(10, 15, 26, 0.86);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(100, 148, 214, 0.28);
+    border-radius: 12px;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 12px 36px rgba(0,0,0,0.6);
+    z-index: 20;
+  }
+  #panel-header {
+    padding: 13px 15px 10px;
+    border-bottom: 1px solid rgba(100, 148, 214, 0.2);
+    background: linear-gradient(135deg, rgba(24,42,74,0.7), rgba(10,15,26,0.4));
+  }
+  #panel-header h1 {
+    font-size: 14.5px; font-weight: 700; letter-spacing: 0.4px; color: #f8fafc;
+    display: flex; align-items: center; gap: 7px;
+  }
+  #panel-header .badge {
+    font-size: 9.5px; font-weight: 700; padding: 2px 6px; border-radius: 99px;
+    background: rgba(34, 229, 139, 0.16); color: #34d399; border: 1px solid rgba(52,211,153,0.35);
+  }
+  #panel-header .sub {
+    font-size: 11px; color: #94a3b8; margin-top: 3px;
+  }
+  #panel-body {
+    flex: 1; overflow-y: auto; padding: 11px 13px 14px;
+    scrollbar-width: thin; scrollbar-color: #334155 transparent;
+  }
+  .sec-title {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.9px;
+    color: #64748b; margin: 11px 0 6px;
+  }
+  .sec-title:first-child { margin-top: 2px; }
+
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill-btn {
+    flex: 1; min-width: 82px;
+    background: rgba(30, 41, 59, 0.72); color: #cbd5e1;
+    border: 1px solid rgba(100, 116, 139, 0.35);
+    border-radius: 7px; padding: 6px 8px;
+    font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: all 0.14s ease; text-align: center;
+  }
+  .pill-btn:hover { background: rgba(51, 65, 85, 0.9); color: #fff; border-color: #60a5fa; }
+  .pill-btn.active {
+    background: linear-gradient(135deg, #1d4ed8, #0284c7);
+    color: #fff; border-color: #38bdf8;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+  }
+  .preset-btn {
+    flex: 0 1 auto; font-size: 10.5px; padding: 4.5px 8px; min-width: 0;
+  }
+
+  /* Layer toggle rows */
+  .layer-card {
+    background: rgba(15, 23, 42, 0.75);
+    border: 1px solid rgba(71, 85, 105, 0.35);
+    border-radius: 8px; padding: 7px 9px; margin-bottom: 6px;
+    transition: border-color 0.15s;
+  }
+  .layer-card.on { border-color: rgba(96, 165, 250, 0.45); }
+  .layer-top {
+    display: flex; align-items: center; gap: 7px; cursor: pointer;
+  }
+  .layer-top input[type=checkbox] { accent-color: #38bdf8; width: 14px; height: 14px; cursor: pointer; }
+  .swatch { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .layer-name { font-size: 11.5px; font-weight: 600; color: #f1f5f9; flex: 1; }
+  .layer-cnt { font-size: 10px; color: #94a3b8; font-family: ui-monospace, monospace; }
+  .layer-slider-row {
+    display: flex; align-items: center; gap: 8px; margin-top: 5px; padding-left: 21px;
+  }
+  .layer-slider-row span { font-size: 9.5px; color: #94a3b8; width: 42px; }
+  .layer-slider-row input[type=range] { flex: 1; accent-color: #38bdf8; height: 3px; cursor: pointer; }
+
+  /* Generic control sliders */
+  .ctrl-row { margin-bottom: 8px; }
+  .ctrl-head {
+    display: flex; justify-content: space-between; font-size: 11px; color: #cbd5e1; margin-bottom: 3px;
+  }
+  .ctrl-val { font-family: ui-monospace, monospace; color: #38bdf8; font-weight: 600; }
+  .ctrl-row input[type=range] { width: 100%; accent-color: #38bdf8; cursor: pointer; }
+  select {
+    width: 100%; background: #0f172a; color: #f1f5f9;
+    border: 1px solid rgba(100,116,139,0.45); border-radius: 7px;
+    padding: 6px 8px; font-size: 11.5px; cursor: pointer;
+  }
+
+  /* Bottom Colorbar & Top-Right Status HUD */
+  #hud-top {
+    position: fixed; top: 14px; right: 14px;
+    background: rgba(10, 15, 26, 0.82); backdrop-filter: blur(10px);
+    border: 1px solid rgba(100, 148, 214, 0.25); border-radius: 10px;
+    padding: 9px 13px; font-size: 11px; color: #cbd5e1; z-index: 20;
+    max-width: 340px;
+  }
+  #hud-top .orb-title { font-weight: 700; color: #f8fafc; font-size: 12px; margin-bottom: 3px; }
+  #hud-top .hint { font-size: 10px; color: #94a3b8; margin-top: 4px; }
+
+  #legend {
+    position: fixed; bottom: 16px; right: 16px;
+    background: rgba(10, 15, 26, 0.84); backdrop-filter: blur(10px);
+    border: 1px solid rgba(100, 148, 214, 0.28); border-radius: 10px;
+    padding: 9px 13px; z-index: 20; width: 290px;
+  }
+  #legend-title { font-size: 10.5px; font-weight: 700; color: #e2e8f0; margin-bottom: 5px; }
+  #legend-bar {
+    height: 11px; border-radius: 4px;
+    background: linear-gradient(90deg, #30123b, #4145ab, #2ab0e5, #2de38b, #b3f336, #faba39, #ea4f0d, #7a0403);
+  }
+  #legend-ticks {
+    display: flex; justify-content: space-between; font-size: 9.5px;
+    color: #94a3b8; font-family: ui-monospace, monospace; margin-top: 3px;
+  }
+  #legend-id { display: none; font-size: 10.5px; line-height: 1.55; }
+  .id-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+
+  #loading {
+    position: fixed; inset: 0; background: rgba(5, 8, 16, 0.88);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    z-index: 100; font-size: 14px; color: #e2e8f0; gap: 10px;
+  }
+  .spinner {
+    width: 34px; height: 34px; border: 3px solid rgba(56,189,248,0.2);
+    border-top-color: #38bdf8; border-radius: 50%; animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="canvas-wrap"></div>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <div id="loading-msg">Loading 3D Sentinel-5P Orbit Layers...</div>
+</div>
+
+<div id="panel">
+  <div id="panel-header">
+    <h1>DISAMAR-GPU 3D <span class="badge">LIVE WEBGL</span></h1>
+    <div class="sub">Interactive Atmospheric Layer Explorer</div>
+  </div>
+  <div id="panel-body">
+    <div class="sec-title">Orbit Dataset</div>
+    <div class="btn-row">
+      <button class="pill-btn active" id="btn-orb-40181">40181 Sahara</button>
+      <button class="pill-btn" id="btn-orb-39588">39588 E. Canada</button>
+      <button class="pill-btn" id="btn-orb-39589">39589 Alberta</button>
+      <button class="pill-btn" id="btn-orb-mosaic">39588+39589 Mosaic</button>
+    </div>
+
+    <div class="sec-title">Quick Compare Modes</div>
+    <div class="btn-row">
+      <button class="pill-btn preset-btn" id="cmp-5b-cld">5-Band + Clouds</button>
+      <button class="pill-btn preset-btn" id="cmp-5b-knmi">5-Band vs KNMI</button>
+      <button class="pill-btn preset-btn" id="cmp-5b-fast">5-Band vs Fast</button>
+      <button class="pill-btn preset-btn" id="cmp-cirrus">Cirrus Gate 3D</button>
+    </div>
+
+    <div class="sec-title">Camera Views (Oblique 3D)</div>
+    <div class="btn-row" id="cam-presets"></div>
+
+    <div class="sec-title">Toggleable Atmospheric Layers</div>
+    <div id="layer-list"></div>
+
+    <div class="sec-title">Color Mapping</div>
+    <select id="color-mode">
+      <option value="0">Altitude — ALH (km ASL, Turbo)</option>
+      <option value="1">Aerosol Absorption / Smoke &amp; Dust (UV AAI)</option>
+      <option value="2">Optical Thickness (AOD / Cloud Frac)</option>
+      <option value="3">Layer Identity (A/B Overlay Compare)</option>
+    </select>
+
+    <div class="sec-title">3D Atmosphere &amp; Altitude Slicer</div>
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Vertical Exaggeration</span><span class="ctrl-val" id="val-exag">55×</span></div>
+      <input type="range" id="sl-exag" min="1" max="150" step="1" value="55" />
+    </div>
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Altitude Slice Min</span><span class="ctrl-val" id="val-amin">0.0 km</span></div>
+      <input type="range" id="sl-amin" min="0" max="12" step="0.1" value="0" />
+    </div>
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Altitude Slice Max</span><span class="ctrl-val" id="val-amax">14.0 km</span></div>
+      <input type="range" id="sl-amax" min="0.5" max="14" step="0.1" value="14" />
+    </div>
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Plume Filter (Min UV AAI)</span><span class="ctrl-val" id="val-aai">-2.0 (All)</span></div>
+      <input type="range" id="sl-aai" min="-2.0" max="4.0" step="0.1" value="-2.0" />
+    </div>
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Point Size</span><span class="ctrl-val" id="val-psize">3.0 px</span></div>
+      <input type="range" id="sl-psize" min="1.2" max="6.5" step="0.1" value="3.0" />
+    </div>
+    <div class="ctrl-row" style="display:flex; gap:10px; align-items:center; margin-top:6px;">
+      <label style="font-size:11px; color:#cbd5e1; display:flex; align-items:center; gap:5px; cursor:pointer;">
+        <input type="checkbox" id="chk-coast" checked style="accent-color:#38bdf8;" /> Coastlines
+      </label>
+      <label style="font-size:11px; color:#cbd5e1; display:flex; align-items:center; gap:5px; cursor:pointer;">
+        <input type="checkbox" id="chk-grid" checked style="accent-color:#38bdf8;" /> Lat/Lon Grid
+      </label>
+    </div>
+  </div>
+</div>
+
+<div id="hud-top">
+  <div class="orb-title" id="hud-orb-title">Orbit 40181</div>
+  <div id="hud-stats">Loading telemetry...</div>
+  <div class="hint">Left-drag: Rotate • Right-drag: Pan • Scroll: Zoom • Tip: Tilt low to see 3D plume altitude over clouds!</div>
+</div>
+
+<div id="legend">
+  <div id="legend-title">Aerosol Layer Height — ALH (km ASL)</div>
+  <div id="legend-grad">
+    <div id="legend-bar"></div>
+    <div id="legend-ticks"><span>0.0</span><span>1.1</span><span>2.2</span><span>3.3</span><span>4.4</span><span>5.5+ km</span></div>
+  </div>
+  <div id="legend-id">
+    <div><span class="id-dot" style="background:#22e58b;"></span>5-Band Joint OE (Ours)</div>
+    <div><span class="id-dot" style="background:#ffbe3b;"></span>Fast O2-A + FullSpec + BD4 + SWIR</div>
+    <div><span class="id-dot" style="background:#ff4d6d;"></span>Operational KNMI L2</div>
+    <div><span class="id-dot" style="background:#e040fb;"></span>Native Cirrus Gate Rejected</div>
+    <div><span class="id-dot" style="background:#e2f1ff;"></span>Real 3D ESA Clouds (at CTH)</div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const EARTH_R = 6.371; // 1 unit = 1000 km
+
+// Convert lat/lon/alt(km) -> THREE.Vector3
+function latLonAltToVec3(latDeg, lonDeg, altKm, exag) {
+  const lat = latDeg * Math.PI / 180.0;
+  const lon = lonDeg * Math.PI / 180.0;
+  const r = EARTH_R + altKm * 0.001 * exag;
+  const cl = Math.cos(lat);
+  return new THREE.Vector3(
+    r * cl * Math.cos(lon),
+    r * Math.sin(lat),
+    -r * cl * Math.sin(lon)
+  );
+}
+
+// Scene, Camera, Renderer
+const wrap = document.getElementById('canvas-wrap');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x050810);
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.05, 120.0);
+camera.position.set(14.0, 5.5, 5.0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2.0));
+renderer.setSize(window.innerWidth, window.innerHeight);
+wrap.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 6.75;
+controls.maxDistance = 32.0;
+controls.rotateSpeed = 0.65;
+
+// Stars background
+{
+  const nStars = 2200;
+  const pos = new Float32Array(nStars * 3);
+  for (let i = 0; i < nStars; i++) {
+    const th = Math.random() * Math.PI * 2.0;
+    const ph = Math.acos(2.0 * Math.random() - 1.0);
+    const rr = 48.0 + Math.random() * 20.0;
+    pos[i * 3]     = rr * Math.sin(ph) * Math.cos(th);
+    pos[i * 3 + 1] = rr * Math.cos(ph);
+    pos[i * 3 + 2] = rr * Math.sin(ph) * Math.sin(th);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x94a3b8, size: 0.14, transparent: true, opacity: 0.55 })));
+}
+
+// Dark Earth sphere + atmospheric limb halo
+const earthGeo = new THREE.SphereGeometry(EARTH_R, 96, 64);
+const earthMat = new THREE.ShaderMaterial({
+  vertexShader: `
+    varying vec3 vNormal;
+    varying vec3 vViewPos;
+    void main() {
+      vNormal = normalize(normalMatrix * normal);
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vViewPos = -mv.xyz;
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vNormal;
+    varying vec3 vViewPos;
+    void main() {
+      vec3 N = normalize(vNormal);
+      vec3 V = normalize(vViewPos);
+      vec3 L = normalize(vec3(0.7, 0.5, 0.8));
+      float ndl = max(dot(N, L), 0.0);
+      float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+      vec3 base = mix(vec3(0.025, 0.045, 0.085), vec3(0.055, 0.095, 0.175), ndl);
+      vec3 col = base + vec3(0.14, 0.42, 0.85) * rim * 0.55;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(earthGeo, earthMat));
+
+// Outer atmospheric glow shell
+const haloGeo = new THREE.SphereGeometry(EARTH_R * 1.032, 64, 48);
+const haloMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  vertexShader: `
+    varying vec3 vNormal;
+    varying vec3 vViewDir;
+    void main() {
+      vNormal = normalize(normalMatrix * normal);
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vViewDir = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vNormal;
+    varying vec3 vViewDir;
+    void main() {
+      float f = pow(max(0.0, 0.68 - dot(normalize(vNormal), normalize(vViewDir))), 2.6);
+      gl_FragColor = vec4(0.22, 0.56, 0.98, f * 0.42);
+    }
+  `
+});
+scene.add(new THREE.Mesh(haloGeo, haloMat));
+
+// Graticule (Lat/Lon lines)
+const gridGroup = new THREE.Group();
+{
+  const segs = [];
+  const R = EARTH_R + 0.004;
+  for (let lat = -75; lat <= 75; lat += 15) {
+    for (let lon = -180; lon < 180; lon += 4) {
+      const a = latLonAltToVec3(lat, lon, 0, 1);
+      const b = latLonAltToVec3(lat, lon + 4, 0, 1);
+      segs.push(a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+  }
+  for (let lon = -180; lon < 180; lon += 15) {
+    for (let lat = -84; lat < 84; lat += 4) {
+      const a = latLonAltToVec3(lat, lon, 0, 1);
+      const b = latLonAltToVec3(lat + 4, lon, 0, 1);
+      segs.push(a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
+  gridGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x1e324d, transparent: true, opacity: 0.45 })));
+}
+scene.add(gridGroup);
+
+// Coastlines group
+const coastGroup = new THREE.Group();
+scene.add(coastGroup);
+
+async function loadCoastlines() {
+  const res = await fetch('data/coastlines.json');
+  const cj = await res.json();
+  function buildSegs(lines, color, opacity, rOff) {
+    const pts = [];
+    for (const ring of lines) {
+      for (let i = 0; i < ring.length - 1; i++) {
+        const a = latLonAltToVec3(ring[i][1], ring[i][0], rOff, 1.0);
+        const b = latLonAltToVec3(ring[i + 1][1], ring[i + 1][0], rOff, 1.0);
+        pts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+  }
+  coastGroup.add(buildSegs(cj.land, 0x6ba7e0, 0.78, 8.0));
+  coastGroup.add(buildSegs(cj.borders, 0x335375, 0.48, 6.0));
+}
+
+// ============================================================================
+// GPU-accelerated 3D Atmospheric Point Shader (strict float GLSL100, 60 FPS!)
+// ============================================================================
+const LAYER_VERT = `
+  attribute vec3 aGeo;      // latDeg, lonDeg, altKm
+  attribute vec3 aMetrics;  // aod_or_cf, aai_or_cbh, ssa
+
+  uniform float uExag;
+  uniform float uAltMin;
+  uniform float uAltMax;
+  uniform float uAaiMin;
+  uniform float uPointSize;
+  uniform float uLayerType; // 0=5B, 1=Fast, 2=KNMI, 3=Clouds, 4=Cirrus, 5=DEM
+  uniform float uColorMode; // 0=ALH, 1=AAI, 2=AOD, 3=Identity
+
+  varying vec3 vColor;
+  varying float vAlphaMul;
+
+  vec3 turbo(float x) {
+    float t = clamp(x, 0.0, 1.0);
+    vec4 r4 = vec4(0.13572138, 4.61539260, -42.66032258, 132.13108234);
+    vec4 g4 = vec4(0.09140261, 2.19418839, 4.84296658, -14.18503333);
+    vec4 b4 = vec4(0.10667330, 12.64194608, -60.58204836, 110.36276771);
+    vec2 r2 = vec2(-152.94239396, 59.28637943);
+    vec2 g2 = vec2(4.27729857, 2.82956604);
+    vec2 b2 = vec2(-89.90310912, 27.34824973);
+    vec4 v4 = vec4(1.0, t, t * t, t * t * t);
+    vec2 v2 = v4.zw * v4.z;
+    return clamp(vec3(
+      dot(v4, r4) + dot(v2, r2),
+      dot(v4, g4) + dot(v2, g2),
+      dot(v4, b4) + dot(v2, b2)
+    ), 0.0, 1.0);
+  }
+
+  vec3 plasma(float x) {
+    float t = clamp(x, 0.0, 1.0);
+    vec3 c0 = vec3(0.05, 0.03, 0.53);
+    vec3 c1 = vec3(0.55, 0.05, 0.64);
+    vec3 c2 = vec3(0.90, 0.42, 0.35);
+    vec3 c3 = vec3(0.98, 0.95, 0.25);
+    if (t < 0.33) return mix(c0, c1, t / 0.33);
+    if (t < 0.66) return mix(c1, c2, (t - 0.33) / 0.33);
+    return mix(c2, c3, (t - 0.66) / 0.34);
+  }
+
+  void main() {
+    float lat = aGeo.x * 0.0174532925;
+    float lon = aGeo.y * 0.0174532925;
+    float alt = aGeo.z;
+    float r = 6.371 + alt * 0.001 * uExag;
+    float cl = cos(lat);
+    vec3 pos = vec3(r * cl * cos(lon), r * sin(lat), -r * cl * sin(lon));
+
+    // Visibility / Altitude Slicer + AAI filter
+    float vis = 1.0;
+    if (uLayerType < 4.5) {
+      if (alt < uAltMin || alt > uAltMax) vis = 0.0;
+    }
+    if (uLayerType < 2.5) {
+      if (aMetrics.y < uAaiMin) vis = 0.0;
+    }
+
+    // Color calculation
+    vAlphaMul = 1.0;
+    if (uLayerType > 4.5) {
+      // Terrain DEM (5)
+      float tn = clamp(alt / 5.0, 0.0, 1.0);
+      vColor = mix(vec3(0.18, 0.27, 0.22), vec3(0.76, 0.68, 0.56), tn);
+      vAlphaMul = 0.85;
+    } else if (uLayerType > 3.5) {
+      // Cirrus Rejected (4)
+      vColor = vec3(0.92, 0.28, 0.98);
+      vAlphaMul = 0.95;
+    } else if (uLayerType > 2.5) {
+      // ESA 3D Clouds (3)
+      float cf = clamp(aMetrics.x, 0.0, 1.0);
+      float cthNorm = clamp(alt / 12.0, 0.0, 1.0);
+      vColor = mix(vec3(0.62, 0.72, 0.84), vec3(0.97, 0.99, 1.0), 0.35 + 0.65 * cthNorm);
+      vAlphaMul = 0.25 + 0.75 * cf;
+    } else {
+      // Aerosol layer (0=5B, 1=Fast, 2=KNMI)
+      if (uColorMode < 0.5) {
+        vColor = turbo(alt / 5.5);
+      } else if (uColorMode < 1.5) {
+        // UV AAI smoke/dust absorption
+        float a = clamp((aMetrics.y + 0.5) / 5.0, 0.0, 1.0);
+        vec3 bg = vec3(0.16, 0.42, 0.82);
+        vec3 dust = vec3(0.98, 0.72, 0.20);
+        vec3 smoke = vec3(0.98, 0.22, 0.12);
+        vColor = (a < 0.45) ? mix(bg, dust, a / 0.45) : mix(dust, smoke, (a - 0.45) / 0.55);
+      } else if (uColorMode < 2.5) {
+        vColor = plasma(aMetrics.x / 2.2);
+      } else {
+        // Identity A/B Compare
+        if (uLayerType < 0.5)      vColor = vec3(0.13, 0.90, 0.55); // 5-Band Emerald
+        else if (uLayerType < 1.5) vColor = vec3(1.00, 0.75, 0.23); // Fast Gold
+        else                       vColor = vec3(1.00, 0.30, 0.43); // KNMI Coral
+      }
+      vAlphaMul = 1.0;
+    }
+
+    vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+    gl_Position = projectionMatrix * mvPos;
+    float distScale = clamp(18.0 / max(0.8, -mvPos.z), 0.85, 4.0);
+    float sizeBoost = (uLayerType > 2.5 && uLayerType < 3.5) ? 1.45 : ((uLayerType > 4.5) ? 0.95 : 1.15);
+    gl_PointSize = vis * uPointSize * sizeBoost * distScale;
+  }
+`;
+
+const LAYER_FRAG = `
+  uniform float uOpacity;
+  uniform float uLayerType;
+  varying vec3 vColor;
+  varying float vAlphaMul;
+
+  void main() {
+    vec2 c = gl_PointCoord - vec2(0.5, 0.5);
+    float d2 = dot(c, c);
+    if (d2 > 0.25) discard;
+    float soft = (uLayerType > 2.5 && uLayerType < 3.5)
+      ? exp(-d2 * 10.0)
+      : smoothstep(0.25, 0.14, d2);
+    float alpha = soft * uOpacity * vAlphaMul;
+    if (alpha < 0.01) discard;
+    gl_FragColor = vec4(vColor, alpha);
+  }
+`;
+
+const LAYER_DEFS = [
+  { key: 'ours_5band',      label: '5-Band Joint OE (Ours)',         color: '#22e58b', typeId: 0.0, defaultOn: true,  defaultOp: 0.92 },
+  { key: 'ours_fast',       label: 'Fast O2-A+FS+BD4+SWIR',          color: '#ffbe3b', typeId: 1.0, defaultOn: false, defaultOp: 0.88 },
+  { key: 'knmi_l2',         label: 'Operational KNMI L2',            color: '#ff4d6d', typeId: 2.0, defaultOn: false, defaultOp: 0.88 },
+  { key: 'esa_clouds',      label: 'Real 3D ESA Clouds (at CTH)',    color: '#dbeafe', typeId: 3.0, defaultOn: true,  defaultOp: 0.42 },
+  { key: 'cirrus_rejected', label: 'Rejected Cirrus (PQF Gate)',     color: '#e040fb', typeId: 4.0, defaultOn: false, defaultOp: 0.90 },
+  { key: 'terrain_dem',     label: '3D Terrain Elevation (DEM)',     color: '#8ca88c', typeId: 5.0, defaultOn: true,  defaultOp: 0.55 },
+];
+
+const CAMERA_PRESETS = {
+  '40181': [
+    { name: 'Full Orbit',         lat: 15,  lon: -12, dist: 16.5, tLat: 12,  tLon: -5 },
+    { name: 'Sahara Dust 3D',     lat: 14,  lon: -26, dist: 9.2,  tLat: 24,  tLon: -2 },
+    { name: 'Greenland KNMI Bug', lat: 55,  lon: -48, dist: 8.6,  tLat: 66,  tLon: -25 },
+    { name: 'S. Ocean KNMI Bug',  lat: -48, lon: -12, dist: 9.0,  tLat: -34, tLon: 10 },
+    { name: 'Atlas & Europe',     lat: 32,  lon: -22, dist: 8.8,  tLat: 39,  tLon: 0 },
+  ],
+  '39588': [
+    { name: 'Full Orbit',          lat: 18,  lon: -92,  dist: 16.5, tLat: 15,  tLon: -82 },
+    { name: 'Canada Wildfires 3D', lat: 44,  lon: -116, dist: 8.8,  tLat: 56,  tLon: -90 },
+    { name: 'Atlantic Plume + Cld',lat: 26,  lon: -92,  dist: 8.8,  tLat: 35,  tLon: -72 },
+    { name: 'Andes 4.5km DEM',     lat: -28, lon: -90,  dist: 8.6,  tLat: -19, tLon: -68 },
+    { name: 'Ontario Cirrus Gate', lat: 37,  lon: -98,  dist: 8.6,  tLat: 48,  tLon: -77 },
+  ],
+  '39589': [
+    { name: 'Full Orbit',          lat: 24,  lon: -118, dist: 16.5, tLat: 20,  tLon: -108 },
+    { name: 'Alberta Wildfires 3D',lat: 46,  lon: -134, dist: 8.5,  tLat: 56,  tLon: -114 },
+    { name: 'Rockies & BC 3D',     lat: 40,  lon: -138, dist: 8.7,  tLat: 52,  tLon: -118 },
+    { name: 'W. Canada + Clouds',  lat: 50,  lon: -124, dist: 9.8,  tLat: 56,  tLon: -112 },
+    { name: 'Western US / Mexico', lat: 22,  lon: -126, dist: 9.2,  tLat: 30,  tLon: -108 },
+  ],
+  'mosaic': [
+    { name: 'Alberta → Atlantic 3D', lat: 36, lon: -112, dist: 11.2, tLat: 52, tLon: -95 },
+    { name: 'Alberta Fire Core 3D',  lat: 46, lon: -134, dist: 8.5,  tLat: 56, tLon: -113 },
+    { name: 'Sask–Manitoba Bridge',  lat: 44, lon: -122, dist: 8.6,  tLat: 55, tLon: -102 },
+    { name: 'Full 2-Orbit Swath',    lat: 18, lon: -106, dist: 17.5, tLat: 16, tLon: -95 },
+  ],
+};
+
+// Shared global shader uniforms
+const sharedUniforms = {
+  uExag:      { value: 55.0 },
+  uAltMin:    { value: 0.0 },
+  uAltMax:    { value: 14.0 },
+  uAaiMin:    { value: -2.0 },
+  uPointSize: { value: 3.0 },
+  uColorMode: { value: 0.0 },
+};
+
+const orbitCache = {};
+let activeOrbitId = '40181';
+let activeLayerMeshes = {};
+const layerState = {};
+for (const d of LAYER_DEFS) {
+  layerState[d.key] = { visible: d.defaultOn, opacity: d.defaultOp };
+}
+
+// Smooth camera fly-to animation
+let flyAnim = null;
+function flyToPreset(p) {
+  const targetPos = latLonAltToVec3(p.lat, p.lon, 0, 1.0).normalize().multiplyScalar(p.dist);
+  const targetLook = latLonAltToVec3(p.tLat, p.tLon, 0, 1.0).multiplyScalar(0.32);
+  flyAnim = {
+    t: 0,
+    dur: 0.9,
+    startPos: camera.position.clone(),
+    endPos: targetPos,
+    startLook: controls.target.clone(),
+    endLook: targetLook,
+  };
+}
+
+function applyLayerProp(key) {
+  const st = layerState[key];
+  const list = activeLayerMeshes[key] || [];
+  for (const m of list) {
+    m.visible = st.visible;
+    m.material.uniforms.uOpacity.value = st.opacity;
+  }
+}
+
+function buildLayerUI(counts) {
+  const container = document.getElementById('layer-list');
+  container.innerHTML = '';
+  for (const def of LAYER_DEFS) {
+    const st = layerState[def.key];
+    const cnt = counts[def.key] || 0;
+    const card = document.createElement('div');
+    card.className = 'layer-card' + (st.visible ? ' on' : '');
+    card.innerHTML = `
+      <label class="layer-top">
+        <input type="checkbox" ${st.visible ? 'checked' : ''} data-key="${def.key}" />
+        <span class="swatch" style="background:${def.color};"></span>
+        <span class="layer-name">${def.label}</span>
+        <span class="layer-cnt">${(cnt / 1000).toFixed(0)}k</span>
+      </label>
+      <div class="layer-slider-row">
+        <span>Opacity</span>
+        <input type="range" min="0.05" max="1.0" step="0.02" value="${st.opacity}" data-op="${def.key}" />
+      </div>
+    `;
+    const chk = card.querySelector('input[type=checkbox]');
+    const rng = card.querySelector('input[type=range]');
+    chk.addEventListener('change', () => {
+      st.visible = chk.checked;
+      card.classList.toggle('on', st.visible);
+      applyLayerProp(def.key);
+    });
+    rng.addEventListener('input', () => {
+      st.opacity = parseFloat(rng.value);
+      applyLayerProp(def.key);
+    });
+    container.appendChild(card);
+  }
+}
+
+function syncUIWithLayerState() {
+  for (const def of LAYER_DEFS) {
+    const st = layerState[def.key];
+    const chk = document.querySelector(`input[data-key="${def.key}"]`);
+    const rng = document.querySelector(`input[data-op="${def.key}"]`);
+    if (chk) {
+      chk.checked = st.visible;
+      chk.closest('.layer-card').classList.toggle('on', st.visible);
+    }
+    if (rng) rng.value = st.opacity;
+    applyLayerProp(def.key);
+  }
+}
+
+function buildCamPresets(orbId) {
+  const row = document.getElementById('cam-presets');
+  row.innerHTML = '';
+  for (const p of CAMERA_PRESETS[orbId]) {
+    const btn = document.createElement('button');
+    btn.className = 'pill-btn preset-btn';
+    btn.textContent = p.name;
+    btn.addEventListener('click', () => flyToPreset(p));
+    row.appendChild(btn);
+  }
+}
+
+async function ensureSingleOrbit(orbId) {
+  if (orbitCache[orbId]) return orbitCache[orbId];
+  const [metaRes, binRes] = await Promise.all([
+    fetch(`data/orbit${orbId}_meta.json`),
+    fetch(`data/orbit${orbId}_layers.bin`),
+  ]);
+  const meta = await metaRes.json();
+  const buf = await binRes.arrayBuffer();
+  const f32 = new Float32Array(buf);
+  const meshes = {};
+
+  for (const def of LAYER_DEFS) {
+    const info = meta.layers[def.key];
+    const n = info.count;
+    const off = info.offset_floats;
+    const geoArr = new Float32Array(n * 3);
+    const metArr = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const s = off + i * 6;
+      geoArr[i * 3]     = f32[s];
+      geoArr[i * 3 + 1] = f32[s + 1];
+      geoArr[i * 3 + 2] = f32[s + 2];
+      metArr[i * 3]     = f32[s + 3];
+      metArr[i * 3 + 1] = f32[s + 4];
+      metArr[i * 3 + 2] = f32[s + 5];
+    }
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(geoArr, 3));
+    geom.setAttribute('aGeo', new THREE.BufferAttribute(geoArr, 3));
+    geom.setAttribute('aMetrics', new THREE.BufferAttribute(metArr, 3));
+
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: LAYER_VERT,
+      fragmentShader: LAYER_FRAG,
+      transparent: true,
+      depthWrite: (def.key !== 'esa_clouds'),
+      uniforms: {
+        uExag:      sharedUniforms.uExag,
+        uAltMin:    sharedUniforms.uAltMin,
+        uAltMax:    sharedUniforms.uAltMax,
+        uAaiMin:    sharedUniforms.uAaiMin,
+        uPointSize: sharedUniforms.uPointSize,
+        uColorMode: sharedUniforms.uColorMode,
+        uLayerType: { value: def.typeId },
+        uOpacity:   { value: layerState[def.key].opacity },
+      },
+    });
+    const pts = new THREE.Points(geom, mat);
+    pts.frustumCulled = false;
+    pts.renderOrder = (def.key === 'terrain_dem') ? 1 : (def.key === 'esa_clouds' ? 2 : 3);
+    meshes[def.key] = pts;
+  }
+  orbitCache[orbId] = { meta, meshes };
+  return orbitCache[orbId];
+}
+
+async function loadOrbit(orbId) {
+  const loadEl = document.getElementById('loading');
+  const loadMsg = document.getElementById('loading-msg');
+  loadEl.style.display = 'flex';
+  loadMsg.textContent = orbId === 'mosaic'
+    ? 'Stitching Orbits 39588 + 39589 (Alberta → Atlantic Mosaic)...'
+    : `Loading Orbit ${orbId} 3D atmospheric layers...`;
+
+  for (const k of Object.keys(activeLayerMeshes)) {
+    for (const m of activeLayerMeshes[k]) scene.remove(m);
+  }
+  activeLayerMeshes = {};
+
+  const ids = orbId === 'mosaic' ? ['39588', '39589'] : [orbId];
+  const entries = await Promise.all(ids.map(ensureSingleOrbit));
+
+  const counts = {};
+  const st = { ours_5band_full: 0, ours_fast_full: 0, knmi_full: 0, cirrus_full: 0 };
+  for (const def of LAYER_DEFS) { activeLayerMeshes[def.key] = []; counts[def.key] = 0; }
+  for (const entry of entries) {
+    for (const def of LAYER_DEFS) {
+      activeLayerMeshes[def.key].push(entry.meshes[def.key]);
+      counts[def.key] += entry.meta.layers[def.key].count;
+      scene.add(entry.meshes[def.key]);
+    }
+    st.ours_5band_full += entry.meta.stats.ours_5band_full;
+    st.ours_fast_full  += entry.meta.stats.ours_fast_full;
+    st.knmi_full       += entry.meta.stats.knmi_full;
+    st.cirrus_full     += entry.meta.stats.cirrus_full;
+  }
+
+  activeOrbitId = orbId;
+  for (const def of LAYER_DEFS) applyLayerProp(def.key);
+
+  buildLayerUI(counts);
+  buildCamPresets(orbId);
+  ['40181', '39588', '39589', 'mosaic'].forEach(id => {
+    const b = document.getElementById(`btn-orb-${id}`);
+    if (b) b.classList.toggle('active', orbId === id);
+  });
+
+  document.getElementById('hud-orb-title').textContent = orbId === 'mosaic'
+    ? '39588 + 39589 Mosaic — Alberta to Atlantic Wildfires (2025-06-03)'
+    : `Orbit ${orbId} — ${entries[0].meta.name}`;
+  document.getElementById('hud-stats').innerHTML =
+    `5-Band Clean: <b>${st.ours_5band_full.toLocaleString()}</b> px &nbsp;|&nbsp; ` +
+    `Fast: <b>${st.ours_fast_full.toLocaleString()}</b> px<br>` +
+    `KNMI L2: <b>${st.knmi_full.toLocaleString()}</b> px &nbsp;|&nbsp; ` +
+    `Cirrus Rejected: <b>${st.cirrus_full.toLocaleString()}</b> px`;
+
+  flyToPreset(CAMERA_PRESETS[orbId][0]);
+  loadEl.style.display = 'none';
+}
+
+// Color mode legend updates
+function setColorMode(mode) {
+  sharedUniforms.uColorMode.value = mode;
+  document.getElementById('color-mode').value = String(mode);
+  const title = document.getElementById('legend-title');
+  const bar = document.getElementById('legend-bar');
+  const ticks = document.getElementById('legend-ticks');
+  const grad = document.getElementById('legend-grad');
+  const idDiv = document.getElementById('legend-id');
+
+  if (mode === 3) {
+    title.textContent = 'Layer Identity (A/B 3D Overlay)';
+    grad.style.display = 'none';
+    idDiv.style.display = 'block';
+  } else {
+    grad.style.display = 'block';
+    idDiv.style.display = 'none';
+    if (mode === 0) {
+      title.textContent = 'Aerosol Layer Height — ALH (km ASL)';
+      bar.style.background = 'linear-gradient(90deg, #30123b, #4145ab, #2ab0e5, #2de38b, #b3f336, #faba39, #ea4f0d, #7a0403)';
+      ticks.innerHTML = '<span>0.0</span><span>1.1</span><span>2.2</span><span>3.3</span><span>4.4</span><span>5.5+ km</span>';
+    } else if (mode === 1) {
+      title.textContent = 'UV Aerosol Absorption Index (AAI)';
+      bar.style.background = 'linear-gradient(90deg, #296bd1, #fab833, #fa381f)';
+      ticks.innerHTML = '<span>-0.5</span><span>0.5</span><span>1.7</span><span>3.0</span><span>4.5+</span>';
+    } else {
+      title.textContent = 'Aerosol Optical Depth (AOD)';
+      bar.style.background = 'linear-gradient(90deg, #0d0887, #8c0da3, #e66b59, #faf240)';
+      ticks.innerHTML = '<span>0.0</span><span>0.5</span><span>1.0</span><span>1.6</span><span>2.2+</span>';
+    }
+  }
+}
+
+// Event bindings
+document.getElementById('btn-orb-40181').addEventListener('click', () => loadOrbit('40181'));
+document.getElementById('btn-orb-39588').addEventListener('click', () => loadOrbit('39588'));
+document.getElementById('btn-orb-39589').addEventListener('click', () => loadOrbit('39589'));
+document.getElementById('btn-orb-mosaic').addEventListener('click', () => loadOrbit('mosaic'));
+
+document.getElementById('cmp-5b-cld').addEventListener('click', () => {
+  layerState.ours_5band.visible = true;
+  layerState.ours_fast.visible = false;
+  layerState.knmi_l2.visible = false;
+  layerState.esa_clouds.visible = true;
+  layerState.cirrus_rejected.visible = false;
+  layerState.terrain_dem.visible = true;
+  setColorMode(0);
+  syncUIWithLayerState();
+});
+document.getElementById('cmp-5b-knmi').addEventListener('click', () => {
+  layerState.ours_5band.visible = true;
+  layerState.ours_fast.visible = false;
+  layerState.knmi_l2.visible = true;
+  layerState.esa_clouds.visible = false;
+  layerState.cirrus_rejected.visible = false;
+  layerState.terrain_dem.visible = true;
+  setColorMode(3);
+  syncUIWithLayerState();
+});
+document.getElementById('cmp-5b-fast').addEventListener('click', () => {
+  layerState.ours_5band.visible = true;
+  layerState.ours_fast.visible = true;
+  layerState.knmi_l2.visible = false;
+  layerState.esa_clouds.visible = false;
+  layerState.cirrus_rejected.visible = false;
+  layerState.terrain_dem.visible = true;
+  setColorMode(3);
+  syncUIWithLayerState();
+});
+document.getElementById('cmp-cirrus').addEventListener('click', () => {
+  layerState.ours_5band.visible = true;
+  layerState.ours_fast.visible = false;
+  layerState.knmi_l2.visible = false;
+  layerState.esa_clouds.visible = true;
+  layerState.cirrus_rejected.visible = true;
+  layerState.terrain_dem.visible = true;
+  setColorMode(0);
+  syncUIWithLayerState();
+});
+
+document.getElementById('color-mode').addEventListener('change', (e) => setColorMode(parseInt(e.target.value, 10)));
+
+document.getElementById('sl-exag').addEventListener('input', (e) => {
+  const v = parseFloat(e.target.value);
+  sharedUniforms.uExag.value = v;
+  document.getElementById('val-exag').textContent = `${v.toFixed(0)}×`;
+});
+document.getElementById('sl-amin').addEventListener('input', (e) => {
+  const v = parseFloat(e.target.value);
+  sharedUniforms.uAltMin.value = v;
+  document.getElementById('val-amin').textContent = `${v.toFixed(1)} km`;
+});
+document.getElementById('sl-amax').addEventListener('input', (e) => {
+  const v = parseFloat(e.target.value);
+  sharedUniforms.uAltMax.value = v;
+  document.getElementById('val-amax').textContent = `${v.toFixed(1)} km`;
+});
+document.getElementById('sl-aai').addEventListener('input', (e) => {
+  const v = parseFloat(e.target.value);
+  sharedUniforms.uAaiMin.value = v;
+  document.getElementById('val-aai').textContent = v <= -1.9 ? '-2.0 (All)' : `≥ ${v.toFixed(1)}`;
+});
+document.getElementById('sl-psize').addEventListener('input', (e) => {
+  const v = parseFloat(e.target.value);
+  sharedUniforms.uPointSize.value = v;
+  document.getElementById('val-psize').textContent = `${v.toFixed(1)} px`;
+});
+document.getElementById('chk-coast').addEventListener('change', (e) => { coastGroup.visible = e.target.checked; });
+document.getElementById('chk-grid').addEventListener('change', (e) => { gridGroup.visible = e.target.checked; });
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Animation Loop
+let lastTime = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastTime) * 0.001);
+  lastTime = now;
+
+  if (flyAnim) {
+    flyAnim.t += dt;
+    const u = Math.min(1.0, flyAnim.t / flyAnim.dur);
+    const s = u * u * (3.0 - 2.0 * u); // smoothstep
+    camera.position.lerpVectors(flyAnim.startPos, flyAnim.endPos, s);
+    controls.target.lerpVectors(flyAnim.startLook, flyAnim.endLook, s);
+    if (u >= 1.0) flyAnim = null;
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+// Boot
+(async () => {
+  await loadCoastlines();
+  await loadOrbit('40181');
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>
