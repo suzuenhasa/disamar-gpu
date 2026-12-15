@@ -7,9 +7,9 @@
 
 # disamar-gpu (`swath_v2`)
 
-Standalone C++/CUDA + `libhdf5` radiative transfer and Optimal Estimation (OE) retrieval engine for Sentinel-5P TROPOMI O2-A (760 nm) and O2-B (687 nm) Aerosol Layer Height (ALH).
+Standalone C++/CUDA + `libhdf5` radiative transfer and Optimal Estimation (OE) retrieval engine for Sentinel-5P TROPOMI O2-A (760 nm), O2-B (687 nm), Band-3 UV (354–388 nm), Band-4 (477 nm O₄), and Band-7 (2.3 μm SWIR) Aerosol Layer Height (ALH).
 
-Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded chunk decompression (`H5Dread_chunk` + `zlib`), performs line-by-line adding-doubling multiple scattering and analytic adjoint Rodgers OE on GPU (FP32 with Dekker–Knuth double-float accumulation, `0` FP64 instructions, `~550 MB` VRAM), and writes CF-1.8 NetCDF4 Level-2 products with 1-σ posterior uncertainties, averaging kernels, DFS, 4×4 covariances, and quality flags.
+Streams compressed Level-1B NetCDF4/HDF5 granules directly from local SSD **or zero-disk from Copernicus S3 (`s3://eodata/Sentinel-5P/...`)** via a custom `H5FDregister` + `libcurl` + OpenSSL SigV4 Virtual File Driver (`0.00 GB` disk, `42%` less network traffic, bitwise-identical), performs line-by-line adding-doubling multiple scattering (exact `2,720`-wl or `4,594 px/s` OSS correlated-*k*) and analytic adjoint Rodgers OE on GPU (FP32 + Dekker–Knuth double-float accumulation, `0` FP64 RT instructions, `~350–550 MB` VRAM), and writes CF-1.8 NetCDF4 Level-2 products with 1-σ uncertainties, averaging kernels, DFS, 4×4 covariances, two-layer vertical profiles, and quality flags.
 
 ## Benchmarks & Validation Summary (Sentinel-5P Orbit 39588, `2025-06-03`, RTX 2070)
 
@@ -56,6 +56,72 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 # Verify 3-Stokes vector RT against Coulson–Dave–Sekera (1960):
 ./bin/disamar-swath-gpu --test-vector
 ```
+
+---
+
+## Quick Start: Recommended Commands (Zero Python, Zero L2 Required)
+
+### A. Flagship Accuracy — Modern Selective 5-Band Full-Orbit (`316 s` GPU, `1,206 px/s`)
+Runs Fast O₂-A across all clear-sky pixels and automatically upgrades elevated/bright/high-χ² pixels (`~43–53%`) to full 5-Band Joint OE (`UV + O2-B + O2-A + BD4 O₄ + SWIR`), plus Tran–Hartmann CIA, intra-layer Chapman, `2.3 μm` NDSI snow mask, 2D bilateral spatial MRF, 3D cloud-adjacency correction, and 2-layer vertical decomposition:
+```bash
+./bin/disamar-swath-gpu \
+  --l1b    /path/to/S5P_OFFL_L1B_RA_BD6_*.nc \
+  --l1b-b5 /path/to/S5P_OFFL_L1B_RA_BD5_*.nc \
+  --l1b-b3 /path/to/S5P_OFFL_L1B_RA_BD3_*.nc \
+  --l1b-b4 /path/to/S5P_OFFL_L1B_RA_BD4_*.nc \
+  --l1b-b7 /path/to/S5P_OFFL_L1B_RA_BD7_*.nc \
+  --ir-uvn /path/to/S5P_OFFL_L1B_IR_UVN_*.nc \
+  --ir-sir /path/to/S5P_OFFL_L1B_IR_SIR_*.nc \
+  --met data/orbit39589_met_20250603T20Z.metbin \
+  --mode warp6 --tile 256 --phase auto --clear-uv 1 --selective-5band 1 \
+  --full-spec 1 --spatial-mrf 1 --cloud-3d-adj 1 --twolayer 1 \
+  --nc-out out/orbit_sel5b_modern.nc
+```
+*(Add `--aai-min 0.0` to focus on absorbing aerosol plumes only like KNMI L2, cutting runtime by `~2.7×`.)*
+
+### B. Ultra-Fast Full-Orbit — OSS 4-Stream (`83 s` GPU / `4,594 px/s` for 381k px; `~30 s` for 140k plumes)
+Auto-loads `cache/o2a_oss_bundle.bin` (`N_oss = 768`) + `cache/o2a_oss_lift.bin` and composes the orbit's exact native ESA CKD ISRF in `< 25 ms`:
+```bash
+./bin/disamar-swath-gpu \
+  --l1b    /path/to/S5P_OFFL_L1B_RA_BD6_*.nc \
+  --l1b-b3 /path/to/S5P_OFFL_L1B_RA_BD3_*.nc \
+  --l1b-b4 /path/to/S5P_OFFL_L1B_RA_BD4_*.nc \
+  --l1b-b7 /path/to/S5P_OFFL_L1B_RA_BD7_*.nc \
+  --ir-uvn /path/to/S5P_OFFL_L1B_IR_UVN_*.nc \
+  --ir-sir /path/to/S5P_OFFL_L1B_IR_SIR_*.nc \
+  --met data/orbit39589_met_20250603T20Z.metbin \
+  --mode warp4_oss --tile 512 --phase auto \
+  --full-spec 1 --spatial-mrf 1 --cloud-3d-adj 1 --twolayer 1 \
+  --nc-out out/orbit_fast_warp4oss.nc
+```
+*(Want `warp4_oss` with full 5-Band Selective OE in `187 s`? Add `--l1b-b5 ... --clear-uv 1 --selective-5band 1`. Want exact `2,720`-wl 4-stream at `2,800 px/s`? Add `--lut cache/o2a_static_bundle.bin`.)*
+
+### C. Zero-Disk Live Copernicus S3 Streaming (`0.00 GB` Disk, `42%` Less Traffic, Bitwise-Identical)
+Any `--l1b*`, `--ir-*`, or `--l2` argument accepts `s3://eodata/Sentinel-5P/...` URLs directly (requires `libcurl` + `libssl-dev` auto-detected by `./build.sh`):
+```bash
+# Put your free Copernicus Data Space Ecosystem S3 keys in ~/.cdse_s3.env (or export them):
+#   export AWS_ACCESS_KEY_ID="..."
+#   export AWS_SECRET_ACCESS_KEY="..."
+#   export AWS_DEFAULT_REGION="default"
+# Optional: tune coalesced HTTP Range page size in MB (default 8 MB x 32 shared RAM slots = 256 MB max):
+#   export DISAMAR_S3_PAGE_MB=8
+
+./bin/disamar-swath-gpu --mode warp4_oss --tile 512 \
+  --l1b s3://eodata/Sentinel-5P/TROPOMI/L1B_RA_BD6/2025/06/03/S5P_OFFL_L1B_RA_BD6_20250603T191914_20250603T210045_39589_03_020101_20250603T224603.nc \
+  --l2  s3://eodata/Sentinel-5P/TROPOMI/L2__AER_LH/2025/06/03/S5P_OFFL_L2__AER_LH_20250603T191914_20250603T210045_39589_03_020800_20250605T115521.nc \
+  --met data/orbit39589_met_20250603T20Z.metbin \
+  --nc-out out/orbit39589_s3_stream.nc
+```
+
+### D. Interactive Three.js 3D Atmospheric Layer Explorer
+Export toggleable 3D layers (`5-Band`, `Fast`, `KNMI L2`, `Real 3D ESA Clouds at CTH`, `Rejected Cirrus`, `3D DEM`) and explore full orbits or stitched multi-orbit continental mosaics in the browser:
+```bash
+python3 viz/export_3d_layers.py
+python3 -m http.server 8765 --directory viz
+# Open http://localhost:8765/orbit_3d_viewer.html
+```
+
+---
 
 ## Sentinel-5P Input Data
 
@@ -288,7 +354,7 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
   --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --l1b-b3 /path/to/RA_BD3.nc \
   --l1b-b4 /path/to/RA_BD4.nc --l1b-b7 /path/to/RA_BD7.nc \
   --ir-uvn /path/to/IR_UVN.nc --ir-sir /path/to/IR_SIR.nc --met data/orbit39589_met_20250603T20Z.metbin \
-  --mode warp6 --tile 256 --selective-5band 1 --clear-uv 1 --full-spec 1 --auto-phase 1 \
+  --mode warp6 --tile 256 --phase auto --selective-5band 1 --clear-uv 1 --full-spec 1 \
   --spatial-mrf 1 --cloud-3d-adj 1 --twolayer 1 --nc-out out/orbit39589_sel5b_modern.nc
 
 # 6. Ultra-Fast OSS 4-Stream (83.0 s GPU / 4,594 px/s for 381k px) & Zero-Disk Live S3 Streaming (0.00 GB disk!):

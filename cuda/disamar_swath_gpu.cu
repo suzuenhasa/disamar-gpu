@@ -4607,14 +4607,19 @@ int main(int argc, char** argv) {
         else if (a == "--thresh-high" && i+1 < argc) cli_thigh = (float)atof(argv[++i]);
         else if (a == "--help" || a == "-h") {
             printf("Usage:\n"
-                   "  Native S5P Orbit HDF5 mode (paired L1B+L2 OR pure-L1B standalone!):\n"
-                   "    disamar-swath-gpu --l1b <RA_BD6.nc> [--l2 <AER_LH.nc>] [--cloud <CLOUD.nc>] [--met <orbit.metbin>]\n"
-                   "                      [--lut <o2a_static_bundle.bin>] [--isrf <band6_isrf_448.bin>] [--out <out.orbitout>] [--nc-out <out.nc>]\n"
-                   "                      [--mode warp6|balanced8|gold10] [--stokes 1|3] [--task retrieve|forward] [--tile 256]\n"
-                   "                      [--qa-min 0.5] [--cloud-refl-max 0.44] [--max-pixels 0] [--max-iter 6]\n"
-                   "                      [--write-spectra 0] [--fit-shift 1] [--fit-ring 0] [--fit-ssa 0] [--fit-dz 0]\n"
-                   "                      [--aer-ssa 0.95] [--aer-dz 0.50] [--au-scale 1] [--use-met 1] [--use-row-isrf 1]\n"
-                   "                      [--test-vector]\n"
+                   "  Native S5P Orbit HDF5 mode (local .nc OR zero-disk s3://eodata/Sentinel-5P/... URLs!):\n"
+                   "    disamar-swath-gpu --l1b <RA_BD6.nc|s3://...> [--l2 <AER_LH.nc|s3://...>] [--cloud <CLOUD.nc>]\n"
+                   "                      [--l1b-b5 <RA_BD5.nc>] [--l1b-b3 <RA_BD3.nc>] [--l1b-b4 <RA_BD4.nc>] [--l1b-b7 <RA_BD7.nc>]\n"
+                   "                      [--ir-uvn <IR_UVN.nc>] [--ir-sir <IR_SIR.nc>] [--met <orbit.metbin>] [--dem <dem.bin>]\n"
+                   "                      [--surf-map <surf.surfmap>] [--build-surf-map <dir> --surf-map-out <out.surfmap>]\n"
+                   "                      [--lut <o2a_bundle.bin>] [--isrf <band6_isrf_448.bin>] [--out <out.orbitout>] [--nc-out <out.nc>]\n"
+                   "                      [--mode warp6|warp4_oss|warp6_oss|balanced8|gold10] [--stokes 1|3] [--tile 256|512]\n"
+                   "                      [--phase hg|mie_smoke|mie_dust|spheroid_dust|auto] [--clear-uv 0|1] [--selective-5band 0|1]\n"
+                   "                      [--full-spec 0|1] [--spatial-mrf 0|1] [--cloud-3d-adj 0|1] [--twolayer 0|1] [--warm-start 0|1]\n"
+                   "                      [--aai-min -999] [--uv-ler-max 0.34] [--qa-min 0.5] [--max-pixels 0] [--max-iter 6]\n"
+                   "                      [--bilayer 0|1] [--cloud-ctx 0|1] [--fit-cf 0|1] [--fit-uv-ssa 0|1] [--fit-sif 0|1|2]\n"
+                   "                      [--fit-ssa 0|1] [--fit-dz 0|1] [--fit-shift 1] [--fit-ring 0] [--use-row-isrf 1]\n"
+                   "                      [--write-spectra 0] [--osse-sweep N] [--test-vector]\n"
                    "  Packed .swath mode:\n"
                    "    disamar-swath-gpu --in <in.swath> --out <out.swathout> [--mode ...] [--tile 128]\n");
             return 0;
