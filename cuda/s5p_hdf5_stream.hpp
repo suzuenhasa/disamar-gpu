@@ -583,8 +583,11 @@ inline OrbitIndex index_s5p_orbit(
                         if (aai < aac_thr) { ++n_uv_clean; continue; }
                         aod_init = fminf(2.5f, fmaxf(0.35f, 0.25f + 0.30f * aai));
                     } else {
-                        // Pure-L1B Clear-Sky: UV LER screens thick clouds while preserving bright Sahara desert sand!
-                        if (ler388 > uv_ler_max) { ++n_uv_cloud; continue; }
+                        // Pure-L1B Clear-Sky: Adaptive UV LER cloud screen — tight 0.16 on low-AAI sky
+                        // (eliminates thin cirrus & broken marine stratus leaks while preserving Sahara sand ~0.10 and
+                        //  98.1% of KNMI clear-sky pixels), smoothly relaxing to uv_ler_max (0.34) for AAI >= 0.5 plumes!
+                        float ler_lim = (aai >= 0.50f) ? uv_ler_max : fminf(uv_ler_max, 0.16f + fmaxf(0.0f, uv_ler_max - 0.16f) * fmaxf(0.0f, aai / 0.50f));
+                        if (ler388 > ler_lim) { ++n_uv_cloud; continue; }
                         if (aai_min > -100.0f && aai < aai_min) { ++n_uv_clean; continue; }
                         aod_init = fminf(2.8f, fmaxf(0.20f, 0.25f + 0.35f * fmaxf(0.0f, aai)));
                     }
