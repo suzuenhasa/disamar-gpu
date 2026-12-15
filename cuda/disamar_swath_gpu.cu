@@ -2860,17 +2860,19 @@ void run_orbit_hdf5_engine(
     if (need_b5 && !l1b_b5_path.empty()) {
         b5idx = s5p_h5::index_band5_l1b(l1b_b5_path, wl_nom_B.front(), wl_nom_B.back());
     }
-    // Optional 3D Cloud Radiative Effect correction table from cloud3d-gpu (.c3dc)
-    std::unordered_map<uint64_t, float2> c3d_map;
+    // Optional 3D Cloud Radiative Effect correction table from cloud3d-gpu (.c3dc v1 or 3-band v2!)
+    struct C3DCorr { float b6_c, b6_o, b5_c, b5_o, u354, u388; };
+    std::unordered_map<uint64_t, C3DCorr> c3d_map;
+    bool c3d_has_mb = false;
     if (!cloud3d_path.empty()) {
         FILE* fc = fopen(cloud3d_path.c_str(), "rb");
         if (!fc) { fprintf(stderr, "[CLOUD3D] Failed to open %s\n", cloud3d_path.c_str()); return; }
         uint32_t hdr3[3] = {0};
-        if (fread(hdr3, 4, 3, fc) != 3 || hdr3[0] != 0x43443343u || hdr3[1] != 1u) {
+        if (fread(hdr3, 4, 3, fc) != 3 || hdr3[0] != 0x43443343u || (hdr3[1] != 1u && hdr3[1] != 2u)) {
             fprintf(stderr, "[CLOUD3D] Invalid C3DC header in %s (magic=0x%08x ver=%u)\n", cloud3d_path.c_str(), hdr3[0], hdr3[1]);
             fclose(fc); return;
         }
-        uint32_t n_c3d = hdr3[2];
+        uint32_t ver_c3d = hdr3[1], n_c3d = hdr3[2];
         std::vector<int32_t> c_sc(n_c3d), c_gx(n_c3d);
         std::vector<float>   c_cf(n_c3d), c_cod(n_c3d), c_cth(n_c3d), c_r3c(n_c3d), c_r1c(n_c3d), c_r3o(n_c3d), c_r1o(n_c3d);
         bool ok = (fread(c_sc.data(), 4, n_c3d, fc) == n_c3d) &&
@@ -2882,15 +2884,37 @@ void run_orbit_hdf5_engine(
                   (fread(c_r1c.data(), 4, n_c3d, fc) == n_c3d) &&
                   (fread(c_r3o.data(), 4, n_c3d, fc) == n_c3d) &&
                   (fread(c_r1o.data(), 4, n_c3d, fc) == n_c3d);
+        std::vector<float> b5_3c, b5_1c, b5_3o, b5_1o, u354_3, u354_1, u388_3, u388_1;
+        if (ok && ver_c3d == 2u) {
+            b5_3c.resize(n_c3d); b5_1c.resize(n_c3d); b5_3o.resize(n_c3d); b5_1o.resize(n_c3d);
+            u354_3.resize(n_c3d); u354_1.resize(n_c3d); u388_3.resize(n_c3d); u388_1.resize(n_c3d);
+            ok = (fread(b5_3c.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(b5_1c.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(b5_3o.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(b5_1o.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(u354_3.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(u354_1.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(u388_3.data(), 4, n_c3d, fc) == n_c3d) &&
+                 (fread(u388_1.data(), 4, n_c3d, fc) == n_c3d);
+            if (ok) c3d_has_mb = true;
+        }
         fclose(fc);
         if (!ok) { fprintf(stderr, "[CLOUD3D] Truncated C3DC file %s\n", cloud3d_path.c_str()); return; }
         c3d_map.reserve((size_t)n_c3d * 2);
         for (uint32_t i = 0; i < n_c3d; ++i) {
             uint64_t key = ((uint64_t)(uint32_t)c_sc[i] << 16) | (uint32_t)c_gx[i];
-            c3d_map[key] = make_float2(c_r3c[i] - c_r1c[i], c_r3o[i] - c_r1o[i]);
+            C3DCorr cr{
+                c_r3c[i] - c_r1c[i], c_r3o[i] - c_r1o[i],
+                c3d_has_mb ? (b5_3c[i] - b5_1c[i]) : 0.0f,
+                c3d_has_mb ? (b5_3o[i] - b5_1o[i]) : 0.0f,
+                c3d_has_mb ? (u354_3[i] - u354_1[i]) : 0.0f,
+                c3d_has_mb ? (u388_3[i] - u388_1[i]) : 0.0f
+            };
+            c3d_map[key] = cr;
         }
-        printf("[CLOUD3D] Loaded %u 3D Cloud RT corrections from %s (gain=%.2f, crop=%d)\n",
-               n_c3d, cloud3d_path.c_str(), cloud3d_gain, cloud3d_crop ? 1 : 0);
+        printf("[CLOUD3D] Loaded %u 3D Cloud RT corrections (v%u, %s) from %s (gain=%.2f, crop=%d)\n",
+               n_c3d, ver_c3d, c3d_has_mb ? "ALL 3 BANDS: O2-A+O2-B+UV" : "O2-A only",
+               cloud3d_path.c_str(), cloud3d_gain, cloud3d_crop ? 1 : 0);
         if (cloud3d_crop) {
             std::vector<OrbitPixelMeta> kept;
             kept.reserve(oidx.pixels.size());
@@ -3548,8 +3572,8 @@ void run_orbit_hdf5_engine(
                 uint64_t key = ((uint64_t)(uint32_t)sl.scanline[i] << 16) | (uint32_t)sl.gpx[i];
                 auto it = c3d_map.find(key);
                 if (it != c3d_map.end()) {
-                    h_c3d[2 * i + 0] = it->second.x;
-                    h_c3d[2 * i + 1] = it->second.y;
+                    h_c3d[2 * i + 0] = it->second.b6_c;
+                    h_c3d[2 * i + 1] = it->second.b6_o;
                 }
             }
             CUDA_CHECK(cudaMemcpy(d_c3d_corr, h_c3d.data(), (size_t)Pn * 2 * sizeof(float), cudaMemcpyHostToDevice));
@@ -3570,6 +3594,19 @@ void run_orbit_hdf5_engine(
                 k_resample_l1b_spectra<<<Pn, 128>>>(
                     Pn, N_nom_B, b5idx.n_ch_win, dau2, has_row_isrf_B ? (int)irhB.n_gpx : 0, d_gpx, d_sza, d_wlwin_B,
                     d_rawrad_B, d_rawndb_B, d_rawql_B, d_wlnom_B, d_solnom_B, d_irB_nat_c0, d_irB_nat_n, d_irB_nat_sol, d_y_B, d_se_B);
+                if (d_c3d_corr && c3d_has_mb && cloud3d_gain != 0.0f) {
+                    std::vector<float> h_c3d_b5((size_t)Pn * 2, 0.0f);
+                    for (int i = 0; i < Pn; ++i) {
+                        uint64_t key = ((uint64_t)(uint32_t)sl.scanline[i] << 16) | (uint32_t)sl.gpx[i];
+                        auto it = c3d_map.find(key);
+                        if (it != c3d_map.end()) {
+                            h_c3d_b5[2 * i + 0] = it->second.b5_c;
+                            h_c3d_b5[2 * i + 1] = it->second.b5_o;
+                        }
+                    }
+                    CUDA_CHECK(cudaMemcpy(d_c3d_corr, h_c3d_b5.data(), (size_t)Pn * 2 * sizeof(float), cudaMemcpyHostToDevice));
+                    k_apply_cloud3d_correction<<<Pn, 128>>>(Pn, N_nom_B, cloud3d_gain, d_c3d_corr, d_y_B, d_se_B);
+                }
             } else {
                 // --dualband-sim 1: generate physically exact O2-B observations on GPU with vegetation red edge!
                 CUDA_CHECK(cudaMemcpy(d_opalh, sl.op_alh, Pn * sizeof(float), cudaMemcpyHostToDevice));
@@ -3582,15 +3619,26 @@ void run_orbit_hdf5_engine(
             }
         }
         if (d_y_uv && !uv_refl_grid.empty()) {
+            static constexpr float uv_t[N_UV] = {0.0f, 6.0f / 34.0f, 13.0f / 34.0f, 26.0f / 34.0f, 1.0f};
             std::vector<float> h_yuv((size_t)Pn * N_UV, 0.0f), h_seuv((size_t)Pn * N_UV, 1e10f);
             for (int i = 0; i < Pn; ++i) {
                 int sc = sl.scanline[i], gx = sl.gpx[i];
                 if (sc >= 0 && sc < uv_nscan && gx >= 0 && gx < uv_ngpx) {
+                    float d354 = 0.0f, d388 = 0.0f;
+                    if (c3d_has_mb && cloud3d_gain != 0.0f) {
+                        uint64_t key = ((uint64_t)(uint32_t)sc << 16) | (uint32_t)gx;
+                        auto it = c3d_map.find(key);
+                        if (it != c3d_map.end()) {
+                            d354 = cloud3d_gain * it->second.u354;
+                            d388 = cloud3d_gain * it->second.u388;
+                        }
+                    }
                     size_t base = ((size_t)sc * uv_ngpx + gx) * N_UV;
                     for (int iw = 0; iw < N_UV; ++iw) {
                         float rv = uv_refl_grid[base + iw], sv = uv_sig_grid[base + iw];
                         if (std::isfinite(rv) && rv > 0.0f && rv < 2.0f && std::isfinite(sv) && sv > 0.0f) {
-                            h_yuv[(size_t)i * N_UV + iw] = rv;
+                            float d_uv = (1.0f - uv_t[iw]) * d354 + uv_t[iw] * d388;
+                            h_yuv[(size_t)i * N_UV + iw] = fmaxf(1e-3f, rv - d_uv);
                             h_seuv[(size_t)i * N_UV + iw] = sv * sv;
                         }
                     }
