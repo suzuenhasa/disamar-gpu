@@ -32,7 +32,6 @@
 #include <algorithm>
 #include <chrono>
 #include <random>
-#include <unordered_map>
 #include "s5p_hdf5_stream.hpp"
 #include "netcdf4_writer.hpp"
 
@@ -2601,47 +2600,6 @@ void run_swath_engine(
 }
 
 #ifdef HAVE_HDF5
-__global__ void k_apply_cloud3d_correction(
-    int P, int N_nom, float gain,
-    const float* __restrict__ c3d_corr,
-    float* __restrict__ y_meas,
-    float* __restrict__ se_meas)
-{
-    int p = blockIdx.x;
-    if (p >= P) return;
-    float dR_cont = c3d_corr[2 * p + 0];
-    float dR_core = c3d_corr[2 * p + 1];
-    if (gain == 0.0f || (fabsf(dR_cont) < 1e-7f && fabsf(dR_core) < 1e-7f)) return;
-
-    float* y  = y_meas  + (size_t)p * N_nom;
-    float* se = se_meas + (size_t)p * N_nom;
-
-    __shared__ float s_ycont, s_ycore;
-    if (threadIdx.x == 0) {
-        float csum = 0.0f; int cn = 0;
-        float ymin = 1e9f;
-        for (int k = 0; k < N_nom; ++k) {
-            if (se[k] > 1e5f) continue;
-            float v = y[k];
-            if (cn < 6) { csum += v; ++cn; }
-            if (v < ymin) ymin = v;
-        }
-        s_ycont = (cn > 0) ? (csum / (float)cn) : 0.1f;
-        s_ycore = (ymin < 1e8f) ? ymin : s_ycont;
-    }
-    __syncthreads();
-
-    float y_cont = s_ycont;
-    float y_core = s_ycore;
-    float inv_span = 1.0f / fmaxf(1e-3f, y_cont - y_core);
-    for (int k = threadIdx.x; k < N_nom; k += blockDim.x) {
-        if (se[k] > 1e5f) continue;
-        float t = fminf(1.0f, fmaxf(0.0f, (y[k] - y_core) * inv_span));
-        float dR = gain * (t * dR_cont + (1.0f - t) * dR_core);
-        y[k] = fmaxf(1e-4f, y[k] - dR);
-    }
-}
-
 template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM, bool USE_VEC3 = false>
 void run_orbit_hdf5_engine(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
@@ -2651,7 +2609,6 @@ void run_orbit_hdf5_engine(
     const std::string& uv_bin_path, float uv_ssa_prior, float uv_aae, bool fit_uv_ssa, bool fit_cf_req, float uv_surf_alb,
     bool clear_uv_req, bool auto_phase,
     float aai_min, float uv_ler_max,
-    const std::string& cloud3d_path, float cloud3d_gain, bool cloud3d_crop,
     const std::string& nc_out_path,
     FILE* fout, bool do_retrieve, int max_iter, int P_TILE, bool write_spectra,
     float qa_min, int max_pixels, bool fit_ring, bool fit_shift, bool fit_ssa, bool fit_dz, bool bilayer_req,
@@ -2860,73 +2817,6 @@ void run_orbit_hdf5_engine(
     if (need_b5 && !l1b_b5_path.empty()) {
         b5idx = s5p_h5::index_band5_l1b(l1b_b5_path, wl_nom_B.front(), wl_nom_B.back());
     }
-    // Optional 3D Cloud Radiative Effect correction table from cloud3d-gpu (.c3dc v1 or 3-band v2!)
-    struct C3DCorr { float b6_c, b6_o, b5_c, b5_o, u354, u388; };
-    std::unordered_map<uint64_t, C3DCorr> c3d_map;
-    bool c3d_has_mb = false;
-    if (!cloud3d_path.empty()) {
-        FILE* fc = fopen(cloud3d_path.c_str(), "rb");
-        if (!fc) { fprintf(stderr, "[CLOUD3D] Failed to open %s\n", cloud3d_path.c_str()); return; }
-        uint32_t hdr3[3] = {0};
-        if (fread(hdr3, 4, 3, fc) != 3 || hdr3[0] != 0x43443343u || (hdr3[1] != 1u && hdr3[1] != 2u)) {
-            fprintf(stderr, "[CLOUD3D] Invalid C3DC header in %s (magic=0x%08x ver=%u)\n", cloud3d_path.c_str(), hdr3[0], hdr3[1]);
-            fclose(fc); return;
-        }
-        uint32_t ver_c3d = hdr3[1], n_c3d = hdr3[2];
-        std::vector<int32_t> c_sc(n_c3d), c_gx(n_c3d);
-        std::vector<float>   c_cf(n_c3d), c_cod(n_c3d), c_cth(n_c3d), c_r3c(n_c3d), c_r1c(n_c3d), c_r3o(n_c3d), c_r1o(n_c3d);
-        bool ok = (fread(c_sc.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_gx.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_cf.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_cod.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_cth.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_r3c.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_r1c.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_r3o.data(), 4, n_c3d, fc) == n_c3d) &&
-                  (fread(c_r1o.data(), 4, n_c3d, fc) == n_c3d);
-        std::vector<float> b5_3c, b5_1c, b5_3o, b5_1o, u354_3, u354_1, u388_3, u388_1;
-        if (ok && ver_c3d == 2u) {
-            b5_3c.resize(n_c3d); b5_1c.resize(n_c3d); b5_3o.resize(n_c3d); b5_1o.resize(n_c3d);
-            u354_3.resize(n_c3d); u354_1.resize(n_c3d); u388_3.resize(n_c3d); u388_1.resize(n_c3d);
-            ok = (fread(b5_3c.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(b5_1c.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(b5_3o.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(b5_1o.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(u354_3.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(u354_1.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(u388_3.data(), 4, n_c3d, fc) == n_c3d) &&
-                 (fread(u388_1.data(), 4, n_c3d, fc) == n_c3d);
-            if (ok) c3d_has_mb = true;
-        }
-        fclose(fc);
-        if (!ok) { fprintf(stderr, "[CLOUD3D] Truncated C3DC file %s\n", cloud3d_path.c_str()); return; }
-        c3d_map.reserve((size_t)n_c3d * 2);
-        for (uint32_t i = 0; i < n_c3d; ++i) {
-            uint64_t key = ((uint64_t)(uint32_t)c_sc[i] << 16) | (uint32_t)c_gx[i];
-            C3DCorr cr{
-                c_r3c[i] - c_r1c[i], c_r3o[i] - c_r1o[i],
-                c3d_has_mb ? (b5_3c[i] - b5_1c[i]) : 0.0f,
-                c3d_has_mb ? (b5_3o[i] - b5_1o[i]) : 0.0f,
-                c3d_has_mb ? (u354_3[i] - u354_1[i]) : 0.0f,
-                c3d_has_mb ? (u388_3[i] - u388_1[i]) : 0.0f
-            };
-            c3d_map[key] = cr;
-        }
-        printf("[CLOUD3D] Loaded %u 3D Cloud RT corrections (v%u, %s) from %s (gain=%.2f, crop=%d)\n",
-               n_c3d, ver_c3d, c3d_has_mb ? "ALL 3 BANDS: O2-A+O2-B+UV" : "O2-A only",
-               cloud3d_path.c_str(), cloud3d_gain, cloud3d_crop ? 1 : 0);
-        if (cloud3d_crop) {
-            std::vector<OrbitPixelMeta> kept;
-            kept.reserve(oidx.pixels.size());
-            for (const auto& px : oidx.pixels) {
-                uint64_t key = ((uint64_t)(uint32_t)px.scanline << 16) | (uint32_t)px.gpx;
-                if (c3d_map.find(key) != c3d_map.end()) kept.push_back(px);
-            }
-            printf("[CLOUD3D] Cropped orbit pixels to 3D domain: %zu -> %zu pixels\n", oidx.pixels.size(), kept.size());
-            oidx.pixels.swap(kept);
-        }
-    }
-
     const uint32_t P_cand = (uint32_t)oidx.pixels.size();
     const int n_ch_win = oidx.n_ch_win;
     const float dau2 = use_au_scale ? oidx.dau2 : 1.0f;
@@ -3189,8 +3079,6 @@ void run_orbit_hdf5_engine(
             printf("[IPA-CF] Sub-pixel cloud fraction IPA enabled in 3-band Bi-Layer AAC (--fit-cf 1, fit_uv_ssa=%d)\n", fit_uv_ssa ? 1 : 0);
         }
     }
-    float *d_c3d_corr = nullptr;
-    if (!c3d_map.empty()) al(&d_c3d_corr, (size_t)P_TILE * 2);
     al(&d_rm,(size_t)P_TILE*N_ANC*M_MODES); al(&d_drzm,(size_t)P_TILE*N_ANC*M_MODES); al(&d_dram,(size_t)P_TILE*N_ANC*M_MODES);
     al(&d_drA_a,P_TILE*N_ANC); al(&d_Ra,P_TILE*N_ANC); al(&d_Ka,P_TILE*k_stride*N_ANC);
     al(&d_rw,P_TILE*k_stride*M_RBF); al(&d_FKhr,(size_t)P_TILE*fk_stride*N_hr);
@@ -3566,19 +3454,6 @@ void run_orbit_hdf5_engine(
         k_resample_l1b_spectra<<<Pn, 128>>>(
             Pn, N_nom, n_ch_win, dau2, has_row_isrf ? (int)irh.n_gpx : 0, d_gpx, d_sza, d_wlwin,
             d_rawrad, d_rawndb, d_rawql, d_wlnom, d_solnom, d_ir_nat_c0, d_ir_nat_n, d_ir_nat_sol, d_y, d_se);
-        if (d_c3d_corr && cloud3d_gain != 0.0f) {
-            std::vector<float> h_c3d((size_t)Pn * 2, 0.0f);
-            for (int i = 0; i < Pn; ++i) {
-                uint64_t key = ((uint64_t)(uint32_t)sl.scanline[i] << 16) | (uint32_t)sl.gpx[i];
-                auto it = c3d_map.find(key);
-                if (it != c3d_map.end()) {
-                    h_c3d[2 * i + 0] = it->second.b6_c;
-                    h_c3d[2 * i + 1] = it->second.b6_o;
-                }
-            }
-            CUDA_CHECK(cudaMemcpy(d_c3d_corr, h_c3d.data(), (size_t)Pn * 2 * sizeof(float), cudaMemcpyHostToDevice));
-            k_apply_cloud3d_correction<<<Pn, 128>>>(Pn, N_nom, cloud3d_gain, d_c3d_corr, d_y, d_se);
-        }
         if (bilayer_mode) {
             k_init_bilayer_from_y<<<(Pn + 63) / 64, 64>>>(
                 Pn, N_nom, d_y, d_se, d_wlnom, d_gpx, d_ir_nat_wl, d_ir_nat_n, d_xc, d_xp);
@@ -3594,19 +3469,6 @@ void run_orbit_hdf5_engine(
                 k_resample_l1b_spectra<<<Pn, 128>>>(
                     Pn, N_nom_B, b5idx.n_ch_win, dau2, has_row_isrf_B ? (int)irhB.n_gpx : 0, d_gpx, d_sza, d_wlwin_B,
                     d_rawrad_B, d_rawndb_B, d_rawql_B, d_wlnom_B, d_solnom_B, d_irB_nat_c0, d_irB_nat_n, d_irB_nat_sol, d_y_B, d_se_B);
-                if (d_c3d_corr && c3d_has_mb && cloud3d_gain != 0.0f) {
-                    std::vector<float> h_c3d_b5((size_t)Pn * 2, 0.0f);
-                    for (int i = 0; i < Pn; ++i) {
-                        uint64_t key = ((uint64_t)(uint32_t)sl.scanline[i] << 16) | (uint32_t)sl.gpx[i];
-                        auto it = c3d_map.find(key);
-                        if (it != c3d_map.end()) {
-                            h_c3d_b5[2 * i + 0] = it->second.b5_c;
-                            h_c3d_b5[2 * i + 1] = it->second.b5_o;
-                        }
-                    }
-                    CUDA_CHECK(cudaMemcpy(d_c3d_corr, h_c3d_b5.data(), (size_t)Pn * 2 * sizeof(float), cudaMemcpyHostToDevice));
-                    k_apply_cloud3d_correction<<<Pn, 128>>>(Pn, N_nom_B, cloud3d_gain, d_c3d_corr, d_y_B, d_se_B);
-                }
             } else {
                 // --dualband-sim 1: generate physically exact O2-B observations on GPU with vegetation red edge!
                 CUDA_CHECK(cudaMemcpy(d_opalh, sl.op_alh, Pn * sizeof(float), cudaMemcpyHostToDevice));
@@ -3619,26 +3481,15 @@ void run_orbit_hdf5_engine(
             }
         }
         if (d_y_uv && !uv_refl_grid.empty()) {
-            static constexpr float uv_t[N_UV] = {0.0f, 6.0f / 34.0f, 13.0f / 34.0f, 26.0f / 34.0f, 1.0f};
             std::vector<float> h_yuv((size_t)Pn * N_UV, 0.0f), h_seuv((size_t)Pn * N_UV, 1e10f);
             for (int i = 0; i < Pn; ++i) {
                 int sc = sl.scanline[i], gx = sl.gpx[i];
                 if (sc >= 0 && sc < uv_nscan && gx >= 0 && gx < uv_ngpx) {
-                    float d354 = 0.0f, d388 = 0.0f;
-                    if (c3d_has_mb && cloud3d_gain != 0.0f) {
-                        uint64_t key = ((uint64_t)(uint32_t)sc << 16) | (uint32_t)gx;
-                        auto it = c3d_map.find(key);
-                        if (it != c3d_map.end()) {
-                            d354 = cloud3d_gain * it->second.u354;
-                            d388 = cloud3d_gain * it->second.u388;
-                        }
-                    }
                     size_t base = ((size_t)sc * uv_ngpx + gx) * N_UV;
                     for (int iw = 0; iw < N_UV; ++iw) {
                         float rv = uv_refl_grid[base + iw], sv = uv_sig_grid[base + iw];
                         if (std::isfinite(rv) && rv > 0.0f && rv < 2.0f && std::isfinite(sv) && sv > 0.0f) {
-                            float d_uv = (1.0f - uv_t[iw]) * d354 + uv_t[iw] * d388;
-                            h_yuv[(size_t)i * N_UV + iw] = fmaxf(1e-3f, rv - d_uv);
+                            h_yuv[(size_t)i * N_UV + iw] = rv;
                             h_seuv[(size_t)i * N_UV + iw] = sv * sv;
                         }
                     }
@@ -3983,7 +3834,6 @@ void run_orbit_hdf5_engine(
     if (d_ir_whi)     cudaFree(d_ir_whi);
     if (d_ir_cwlic)   cudaFree(d_ir_cwlic);
     if (d_ir_u16)     cudaFree(d_ir_u16);
-    if (d_c3d_corr) cudaFree(d_c3d_corr);
     cudaFree(d_rw); cudaFree(d_FKhr); cudaFree(d_FKnom); cudaFree(d_FKtr); cudaFree(d_Fonly);
 }
 #endif // HAVE_HDF5
@@ -3991,13 +3841,13 @@ void run_orbit_hdf5_engine(
 #include "osse_identifiability.cuh"
 
 int main(int argc, char** argv) {
-    std::string in_path, l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, cloud3d_path, out_path, nc_out_path, osse_out_path, mode = "warp6", task = "retrieve", phase_mode = "hg";
+    std::string in_path, l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, out_path, nc_out_path, osse_out_path, mode = "warp6", task = "retrieve", phase_mode = "hg";
     int max_iter = 6, tile = 256, max_pixels = 0, stokes_dim = 1, osse_n_per_regime = 0, fit_sif = 0;
-    bool write_spectra = true, fit_ring = false, fit_shift = true, fit_ssa = false, fit_dz = false, bilayer_mode = false, dualband_sim = false, fit_uv_ssa = false, fit_cf = false, clear_uv = false, cloud3d_crop = false;
+    bool write_spectra = true, fit_ring = false, fit_shift = true, fit_ssa = false, fit_dz = false, bilayer_mode = false, dualband_sim = false, fit_uv_ssa = false, fit_cf = false, clear_uv = false;
     bool use_au_scale = true, use_per_px_met = true, use_row_isrf = true, test_vector = false;
     float cli_tlow = -1.0f, cli_thigh = -1.0f, qa_min = 0.5f, cloud_refl_max = 0.44f, angstrom_exp = 1.5f;
     float aer_ssa_prior = AER_SSA_DEF, aer_dz_prior = AER_DZ_DEF;
-    float uv_ssa_prior = 0.87f, uv_aae = 2.0f, uv_surf_alb = 0.05f, aai_min = -999.0f, uv_ler_max = 0.34f, cloud3d_gain = 1.0f;
+    float uv_ssa_prior = 0.87f, uv_aae = 2.0f, uv_surf_alb = 0.05f, aai_min = -999.0f, uv_ler_max = 0.34f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -4038,9 +3888,6 @@ int main(int argc, char** argv) {
         else if (a == "--uv-cache-out" && i+1 < argc) uv_cache_out = argv[++i];
         else if (a == "--clear-uv" && i+1 < argc) clear_uv = (atoi(argv[++i]) != 0);
         else if (a == "--uv-bin" && i+1 < argc) uv_bin_path = argv[++i];
-        else if (a == "--cloud3d" && i+1 < argc) cloud3d_path = argv[++i];
-        else if (a == "--cloud3d-gain" && i+1 < argc) cloud3d_gain = (float)atof(argv[++i]);
-        else if (a == "--cloud3d-crop" && i+1 < argc) cloud3d_crop = (atoi(argv[++i]) != 0);
         else if (a == "--uv-ssa" && i+1 < argc) uv_ssa_prior = (float)atof(argv[++i]);
         else if (a == "--uv-aae" && i+1 < argc) uv_aae = (float)atof(argv[++i]);
         else if (a == "--fit-uv-ssa" && i+1 < argc) fit_uv_ssa = (atoi(argv[++i]) != 0);
@@ -4216,16 +4063,16 @@ int main(int argc, char** argv) {
         }
         if (stokes_dim == 3) {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, cloud3d_path, cloud3d_gain, cloud3d_crop, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
         } else if (mode == "warp6") {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, cloud3d_path, cloud3d_gain, cloud3d_crop, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
         } else if (mode == "balanced8") {
             float tl = (cli_tlow > 0) ? cli_tlow : 2.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 5.0e-4f;
-            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, cloud3d_path, cloud3d_gain, cloud3d_crop, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
+            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
         } else if (mode == "gold10") {
             float tl = (cli_tlow > 0) ? cli_tlow : 1.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 3.0e-4f;
-            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, cloud3d_path, cloud3d_gain, cloud3d_crop, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
+            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
         } else {
             fprintf(stderr, "Unknown --mode '%s'\n", mode.c_str()); if (fout) fclose(fout); return 1;
         }
