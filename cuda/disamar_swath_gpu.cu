@@ -3325,6 +3325,7 @@ void run_orbit_hdf5_engine(
         pal(&sl.aod_p, P_TILE); pal(&sl.alb_p, P_TILE); pal(&sl.lat, P_TILE); pal(&sl.lon, P_TILE); pal(&sl.op_alh, P_TILE);
         pal(&sl.T_met, (size_t)P_TILE * N_MET_P);
         pal(&sl.scanline, P_TILE); pal(&sl.gpx, P_TILE); pal(&sl.glint_risk, P_TILE);
+        pal(&sl.uv_aai, P_TILE); pal(&sl.uv_ler388, P_TILE);
         pal(&sl.raw_rad, (size_t)P_TILE * n_ch_win);
         pal(&sl.raw_ndb, (size_t)P_TILE * n_ch_win);
         pal(&sl.raw_ql,  (size_t)P_TILE * n_ch_win);
@@ -4012,12 +4013,23 @@ void run_orbit_hdf5_engine(
                 if (r.n_iter >= max_iter) { pqf |= nc4_out::PQF_MAX_ITER; q *= 0.85f; }
                 if (r.chi2_dof > 400.0f)  { pqf |= nc4_out::PQF_HIGH_CHI2; q *= 0.50f; }
                 else if (r.chi2_dof > 150.0f) { q *= 0.80f; }
-                if (r.dfs < 1.2f || r.ak_alh < 0.25f) { pqf |= nc4_out::PQF_LOW_DFS; q *= 0.55f; }
-                if (z_agl <= 0.11f || z_agl >= 12.4f) { pqf |= nc4_out::PQF_BOUND_CLIPPED; q *= 0.65f; }
+                if (r.dfs < 1.2f || r.ak_alh < 0.25f) { pqf |= nc4_out::PQF_LOW_DFS; q *= 0.65f; }
+                if (z_agl >= 12.4f) { pqf |= nc4_out::PQF_BOUND_CLIPPED; q *= 0.65f; }
+                else if (z_agl <= 0.11f) { pqf |= nc4_out::PQF_BOUND_CLIPPED; q *= 0.92f; }
                 if (sl.glint_risk[i]) { pqf |= nc4_out::PQF_SUNGLINT_RISK; q *= 0.70f; }
                 if (oidx.pure_l1b)    { pqf |= nc4_out::PQF_PURE_L1B_SCREEN; }
                 if (bilayer_mode)     { pqf |= nc4_out::PQF_BILAYER_AAC; }
                 if constexpr (USE_VEC3) { pqf |= nc4_out::PQF_VECTOR_RT; }
+                // Native Pure-L1B White-Cirrus / Thin-Cloud Gate (ZERO L2__CLOUD!):
+                // Elevated retrieved layer (>= 3.8 km AMSL) with zero UV aerosol absorption (AAI < 0.35),
+                // or optically thin elevated layer (AOD < 0.30 & AAI < 0.50) -> white ice cirrus, not smoke/dust!
+                if (!bilayer_mode && oidx.has_uv_screen && std::isfinite(sl.uv_aai[i])) {
+                    if ((z_amsl >= 3.8f && sl.uv_aai[i] < 0.35f) ||
+                        (z_amsl >= 3.8f && aod_r < 0.30f && sl.uv_aai[i] < 0.50f)) {
+                        pqf |= nc4_out::PQF_CIRRUS_SUSPECT;
+                        q *= 0.25f;
+                    }
+                }
                 r.qa_val = q; r.pqf = pqf;
                 nc_recs.push_back(r);
             }
@@ -4083,6 +4095,7 @@ void run_orbit_hdf5_engine(
         cudaFreeHost(sl.sza); cudaFreeHost(sl.vza); cudaFreeHost(sl.raa); cudaFreeHost(sl.surf_p); cudaFreeHost(sl.z_surf_in);
         cudaFreeHost(sl.aod_p); cudaFreeHost(sl.alb_p); cudaFreeHost(sl.lat); cudaFreeHost(sl.lon); cudaFreeHost(sl.op_alh);
         cudaFreeHost(sl.T_met); cudaFreeHost(sl.scanline); cudaFreeHost(sl.gpx); cudaFreeHost(sl.glint_risk);
+        cudaFreeHost(sl.uv_aai); cudaFreeHost(sl.uv_ler388);
         cudaFreeHost(sl.raw_rad); cudaFreeHost(sl.raw_ndb); cudaFreeHost(sl.raw_ql);
         if (sl.raw_rad_b5) { cudaFreeHost(sl.raw_rad_b5); cudaFreeHost(sl.raw_ndb_b5); cudaFreeHost(sl.raw_ql_b5); }
         if (sl.aux_spec) cudaFreeHost(sl.aux_spec);

@@ -39,6 +39,7 @@ static constexpr uint32_t PQF_SUNGLINT_RISK    = 1u << 4;
 static constexpr uint32_t PQF_PURE_L1B_SCREEN  = 1u << 5;
 static constexpr uint32_t PQF_VECTOR_RT        = 1u << 6;
 static constexpr uint32_t PQF_BILAYER_AAC      = 1u << 7;
+static constexpr uint32_t PQF_CIRRUS_SUSPECT   = 1u << 8;
 
 struct PixelResultRecord {
     int32_t scanline, gpx;
@@ -262,7 +263,7 @@ inline bool write_cf_netcdf4(
         write_3d_f32(g_det, "sif_760_mw", n_scan, n_gpx, v_sif760, d_time, d_scan, d_gpx, "mW m-2 sr-1 nm-1", "Retrieved far-red solar-induced chlorophyll fluorescence at 758 nm (O2-A)");
     }
     write_3d_f32(g_det, "reference_knmi_alh",                n_scan, n_gpx, v_opalh, d_time, d_scan, d_gpx, "m",  "Co-located operational KNMI L2 ALH (when --l2 supplied)");
-    write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt");
+    write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt b7=bilayer b8=cirrus_suspect");
 
     // Compact 5D posterior covariance [1, n_scan, n_gpx, 4, 4] (chunked + zlib -> sparse NaNs compress tiny!)
     {

@@ -43,6 +43,7 @@ struct OrbitOutHeader {
 struct OrbitPixelMeta {
     int32_t scanline, gpx;
     float lat, lon, sza, vza, raa, surf_p_hpa, z_surf_km, alb, aod, op_alh_km;
+    float uv_aai = NAN, uv_ler388 = NAN;
     uint8_t glint_risk;
     float T_met[N_MET_P];
 };
@@ -576,6 +577,8 @@ inline OrbitIndex index_s5p_orbit(
                     if (!(r354 > 0.01f && r354 < 1.5f && r388 > 0.01f && r388 < 1.5f)) continue;
                     float ler388 = 0.0f;
                     float aai = uv_lut->compute_aai(r354, r388, sz, vz, raa, pm.surf_p_hpa, ler388);
+                    pm.uv_aai = aai;
+                    pm.uv_ler388 = ler388;
                     if (bilayer_mode) {
                         // Pure-L1B Aerosol-Above-Cloud: require bright UV cloud deck AND real absorbing aerosol above it!
                         if (ler388 < 0.30f) { ++n_uv_cloud; continue; }
@@ -622,6 +625,7 @@ struct PinnedOrbitTile {
     bool eof = false;
     float *sza = nullptr, *vza = nullptr, *raa = nullptr, *surf_p = nullptr, *z_surf_in = nullptr;
     float *aod_p = nullptr, *alb_p = nullptr, *lat = nullptr, *lon = nullptr, *op_alh = nullptr;
+    float *uv_aai = nullptr, *uv_ler388 = nullptr;
     float *T_met = nullptr; // [P_TILE * N_MET_P]
     int   *scanline = nullptr, *gpx = nullptr;
     uint8_t *glint_risk = nullptr;
@@ -1622,6 +1626,8 @@ inline void producer_stream_l1b(
             sl.alb_p[filled]      = alb_use;
             sl.aod_p[filled]      = pm.aod;
             sl.op_alh[filled]     = pm.op_alh_km;
+            sl.uv_aai[filled]     = pm.uv_aai;
+            sl.uv_ler388[filled]  = pm.uv_ler388;
             sl.glint_risk[filled] = pm.glint_risk;
             memcpy(sl.T_met + (size_t)filled * N_MET_P, pm.T_met, N_MET_P * sizeof(float));
             size_t dst_off = (size_t)filled * ncw;
