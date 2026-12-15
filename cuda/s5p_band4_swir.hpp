@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <thread>
 #include <chrono>
+#include "s5p_s3_vfd.hpp"
 
 namespace s5p_b47 {
 
@@ -78,7 +79,7 @@ inline std::vector<int> map_cols_to_b6(
     for (int g = 0; g < 448; ++g) col_map[g] = std::min(ngx - 1, (int)((double)g * ngx / 448.0));
     if (l1b_b6_path.empty()) return col_map;
 
-    hid_t f6 = H5Fopen(l1b_b6_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t f6 = s5p_s3::open_h5_readonly(l1b_b6_path, H5P_DEFAULT);
     if (f6 < 0) return col_map;
     int ns6 = 0, ng6 = 0, ns6b = 0, ng6b = 0;
     std::vector<float> lat6, lon6;
@@ -129,7 +130,7 @@ inline bool extract_band4_o4(
 {
     auto t0 = std::chrono::steady_clock::now();
     // 1. Load BAND4_IRRADIANCE from IR_UVN
-    hid_t fir = H5Fopen(ir_uvn_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t fir = s5p_s3::open_h5_readonly(ir_uvn_path, H5P_DEFAULT);
     if (fir < 0) { fprintf(stderr, "[BD4-O4] Cannot open IR_UVN: %s\n", ir_uvn_path.c_str()); return false; }
     std::vector<hsize_t> di_e, di_w;
     std::vector<float> e_raw, we_raw;
@@ -143,7 +144,7 @@ inline bool extract_band4_o4(
     // 2. Open Band-4 L1B
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
-    hid_t f4 = H5Fopen(l1b_b4_path.c_str(), H5F_ACC_RDONLY, fapl);
+    hid_t f4 = s5p_s3::open_h5_readonly(l1b_b4_path, fapl);
     H5Pclose(fapl);
     if (f4 < 0) { fprintf(stderr, "[BD4-O4] Cannot open RA_BD4: %s\n", l1b_b4_path.c_str()); return false; }
 
@@ -315,7 +316,7 @@ inline bool extract_band7_swir(
     Band7Grid& out)
 {
     auto t0 = std::chrono::steady_clock::now();
-    hid_t fir = H5Fopen(ir_sir_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t fir = s5p_s3::open_h5_readonly(ir_sir_path, H5P_DEFAULT);
     if (fir < 0) { fprintf(stderr, "[BD7-SWIR] Cannot open IR_SIR: %s\n", ir_sir_path.c_str()); return false; }
     std::vector<hsize_t> di_e, di_w;
     std::vector<float> e_raw, we_raw;
@@ -328,7 +329,7 @@ inline bool extract_band7_swir(
 
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
-    hid_t f7 = H5Fopen(l1b_b7_path.c_str(), H5F_ACC_RDONLY, fapl);
+    hid_t f7 = s5p_s3::open_h5_readonly(l1b_b7_path, fapl);
     H5Pclose(fapl);
     if (f7 < 0) { fprintf(stderr, "[BD7-SWIR] Cannot open RA_BD7: %s\n", l1b_b7_path.c_str()); return false; }
 

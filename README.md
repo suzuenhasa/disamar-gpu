@@ -33,6 +33,9 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 | **Zero-L2 + Same-Orbit Band-4 `477 nm O₄` + Band-7 `2.3 μm` SWIR** (`--l1b-b4 --l1b-b7 --ir-sir`) | `137,230` (`39588`) / `157,912` (`40181`) px (`0` FP64 ops) | `66.9 s` / `78.4 s` (`2,013–2,053 px/s`) | `91.8 s` (`39588`, `BD4 6.6 s` + `BD7 3.1 s`) | `477 nm O₂–O₂` `P²` height (`r = -0.43` Ocean / `-0.60` Land) + ocean `2.3 μm` SWIR coarse-dust vs smoke (`2.6×` ocean / `4.0×` desert-vs-forest): **Orbit 39588** ALL **`1.026 → 0.827 km (-19.4%)`**, Veg/Forest **`0.811 → 0.625 km (-22.9%, r: 0.762 → 0.801)`**, NA Smoke **`1.178 → 0.861 km (-26.9%)`**, Thick Smoke **`0.886 → 0.661 km (-25.4%)`**; **Orbit 40181** Dark Ocean `0.389 → 0.387 km`, Sahara Core `0.739 → 0.732 km`, Angola Smoke `0.481 → 0.480 km` |
 | **Zero-L2 + 13-Day GPU Dynamic Directional Surface Map** (`--build-surf-map` / `--surf-map`, Adaptive Live-Override) | `13` daily `RA_BD6` orbits (`112.7 s` GPU build, `254K` E–W BRDF cells) → blind Orbit `40181` (`157,912` Fast / `196,010` 5-Band) | `76.8 s` Fast / `289.8 s` 5-Band (`2,056` / `676 px/s`) | `87.5 s` / `309.3 s` | Zero KNMI DLER! Matches KNMI 5-year Sahara median **`0.4184` vs `0.4189`**. Adaptive live-override prior cuts **Fast** `Veg/Land` `-5.8%` (`0.676 → 0.636 km`), Sahara Core `-5.0%` (`0.739 → 0.702 km`), Angola Smoke `-2.5%` (`r: 0.475 → 0.539`); **5-Band Full Stack (`UV+BD4+O2B+O2A+SWIR+SurfMap`)** cuts Sahara Core **`0.721 → 0.662 km (-8.1%, bias +0.028 km)`**, Veg/Land **`0.563 → 0.531 km (-5.7%)`**, ALL `0.649 → 0.638 km` |
 | **Full Clear-Sky Swath + Native White-Cirrus QA Gate** (`--aai-min -999`, `PQF_CIRRUS_SUSPECT`, Zero L2) | `40181`: `509K` 5-Band / `494K` Fast (`2.5–2.6×` KNMI)<br>`39588`: `329K` 5-Band / `290K` Fast (`1.9–2.2×` KNMI) | `40181`: `828 s` / **`267 s`** (`2,185 px/s`)<br>`39588`: `711 s` / **`215 s`** (`2,065 px/s`) | `40181`: `965 s` / **`314 s`**<br>`39588`: `747 s` / **`371 s`** | Native pure-L1B UV+ALH white-cirrus flag (`0` FP64 ops, `0.00 s` overhead) removes thin high cirrus without touching `L2__CLOUD`: **`40181`** `3.5%` cloudy (cleaner than KNMI `3.7%`!), dark-red (`≥4.5 km`) real-dust purity **`79%–83%`** vs KNMI **`27%`**, `med \|Δ\| = 0.622 km` (5-Band) / `0.660 km` (Fast `3.1×` faster); **`39588`** `11.3–11.5%` cloudy (KNMI `11.2%`), dark-red real-smoke purity **`86%`** (5-Band) / `71%` (Fast) vs KNMI `62%`, `med \|Δ\| = 0.675 km` (5-Band, Plumes `r = 0.720`) / **`0.596 km`** (Fast, `bias = -0.006 km`) |
+| **Modern Selective 5-Band + Spatial MRF + 3D Cloud-Adj + Two-Layer + NDSI Snow** (`--selective-5band 1 --spatial-mrf 1 --cloud-3d-adj 1 --twolayer 1`) | Blind `39589` (Alberta): `381K` px<br>`40181` (Sahara/Greenland): `583K` px | `39589`: **`316.2 s`** (`1,206 px/s`, `1.77×` vs `560.5 s`)<br>`40181`: **`578.0 s`** (`1,008 px/s`, `1.43×` vs `828.2 s`) | `39589`: `373 s`<br>`40181`: `680 s` | Tran–Hartmann `(296/T)^1.85` `O₂–O₂` CIA + intra-layer pseudo-spherical Chapman + native `2.3 μm` SWIR `NDSI` snow mask (`2,002` Greenland / `867` Arctic px) + adaptive 5-Band routing (`43.6%`/`53.0%` upgraded) + 2D bilateral MRF + pure-L1B bright-cloud adjacency + 2-peak vertical profile `(z_low, z_high)`: **`39589`** ALL **`0.611 → 0.506 km (-17.2%)`**, Plumes **`0.684 → 0.562 km (-17.8%, r 0.856 → 0.879)`**, Dark-Red smoke purity `52.3% → 59.5%`; **`40181`** ALL **`0.622 → 0.564 km (-9.3%)`**, Plumes **`0.761 → 0.644 km (-15.4%)`**, Sahara **`0.770 → 0.664 km (-13.8%)`**, Cloudy **`3.4%`** (cleaner than KNMI `3.7%`) |
+| **OSS Correlated-*k* 4-Stream Ultra-Fast** (`--mode warp4_oss --tile 512`, `N_oss = 768` + pre-composed native ESA ISRF) | Blind `39589`: `381,327` full-swath clear-sky px | **`83.0 s`** (`4,594 px/s`, **`2.47×`** faster than `warp6`)<br>Sel-5B: **`186.9 s`** (`2,040 px/s`, **`3.0×`** faster than 5-Band) | `184.1 s` Fast<br>`244.1 s` Sel-5B | RT-independent multi-altitude transmission OSS (`Refl RMS = 1.49×10⁻⁵`, `0.020%`, `21.6×` faster ISRF kernel, `0` FP64 ops): `med χ²/dof = 35.3` (vs `35.7` `warp6`), cloudy `5.2%` (vs `6.7%`), dark-red smoke purity `27.0%` (vs `23.6%`), Alberta `0.661 km` (vs `0.693 km`); honest trade-off: full-orbit Plume `med \|Δ\| = 0.866 km, r = 0.747` (vs flagship `warp6` Selective-5B `0.562 km, r = 0.879`) |
+| **Native C++ Zero-Disk S3 HDF5 VFD Streamer** (`s3://eodata/Sentinel-5P/...`, `H5FDregister` + `libcurl` + OpenSSL SigV4) | Live Orbit `39589` (`3.53 GB` `RA_BD6` + `91 MB` `AER_LH` directly from Copernicus CDSE S3) | `0.00 GB` disk usage (`255` coalesced `8 MB` GETs, `13.5 MB/s`) | **`42.2%` less network traffic** (`2.04 / 3.53 GB` streamed; `0.9%` for indexing) | **`BITWISE_IDENTICAL = True` (`max_abs_diff = 0.000e+00`)** across `aerosol_mid_height`, `aerosol_optical_thickness`, `qa_value`, and `chi_square` vs local SSD file; process-wide `256 MB` shared LRU RAM cache prevents duplicate metadata fetches across bands |
 | **6-Regime GPU Synthetic Identifiability Sweep** (`--osse-sweep 4000`) | `24,000` 3-layer atm × 4 OE configs (`96,000` retrievals) | `313.1 s` (`307 retr/s`) | `313.1 s` | Maps detection TP, clean/cirrus FP, `(AOD, Δz)` identifiability phase space, and 3-layer cirrus bias across all 6 regimes and 4 configurations |
 | **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
@@ -42,7 +45,8 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 
 - NVIDIA GPU + CUDA Toolkit (`nvcc`, `cublas`)
 - `libhdf5` + `libhdf5_hl` development headers/libraries (`conda install hdf5` or `sudo apt install libhdf5-dev`)
-- **Zero Python required at runtime:** the entire Sentinel-5P L1B Band-6 / Band-5 / Band-3 HDF5 reader, `14 × 400 m small_pixel_radiance` sub-pixel cloud context, full-spectrum physics, radiative transfer, Optimal Estimation, and CF-1.8 NetCDF4 writer run 100% in native C++/CUDA. *(Optional plotting scripts are only for offline PNG figures.)*
+- Optional (auto-detected by `build.sh`): `libcurl` + OpenSSL (`libssl-dev`) for **native zero-disk `s3://` HDF5 streaming** directly from Copernicus Data Space Ecosystem (`~/.cdse_s3.env` or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`)
+- **Zero Python required at runtime:** the entire Sentinel-5P L1B Band-6 / Band-5 / Band-4 / Band-3 / Band-7 HDF5 reader (local or `s3://`), `14 × 400 m small_pixel_radiance` sub-pixel cloud context, full-spectrum physics, radiative transfer, Optimal Estimation, spatial MRF, 2-layer vertical decomposition, and CF-1.8 NetCDF4 writer run 100% in native C++/CUDA. *(Optional plotting scripts are only for offline PNG figures.)*
 
 ```bash
 ./build.sh
@@ -278,6 +282,20 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
   --met data/orbit40181_met_full.metbin --dem cache/global_dem_025deg.bin \
   --phase auto --full-spec 1 --surf-map cache/surf14_40181_v2.surfmap --aai-min -999 --uv-ler-max 0.34 \
   --nc-out out/orbit40181_zero_l2_fullswath.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
+
+# 5. Flagship Modern Selective 5-Band + Spatial MRF + 3D Cloud-Adj + Two-Layer (Orbit 39589: 316.2 s GPU, ALL 0.506 km):
+./bin/disamar-swath-gpu \
+  --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --l1b-b3 /path/to/RA_BD3.nc \
+  --l1b-b4 /path/to/RA_BD4.nc --l1b-b7 /path/to/RA_BD7.nc \
+  --ir-uvn /path/to/IR_UVN.nc --ir-sir /path/to/IR_SIR.nc --met data/orbit39589_met_20250603T20Z.metbin \
+  --mode warp6 --tile 256 --selective-5band 1 --clear-uv 1 --full-spec 1 --auto-phase 1 \
+  --spatial-mrf 1 --cloud-3d-adj 1 --twolayer 1 --nc-out out/orbit39589_sel5b_modern.nc
+
+# 6. Ultra-Fast OSS 4-Stream (83.0 s GPU / 4,594 px/s for 381k px) & Zero-Disk Live S3 Streaming (0.00 GB disk!):
+./bin/disamar-swath-gpu --mode warp4_oss --tile 512 \
+  --l1b s3://eodata/Sentinel-5P/TROPOMI/L1B_RA_BD6/2025/06/03/S5P_OFFL_L1B_RA_BD6_..._39589_...nc \
+  --l2  s3://eodata/Sentinel-5P/TROPOMI/L2__AER_LH/2025/06/03/S5P_OFFL_L2__AER_LH_..._39589_...nc \
+  --met data/orbit39589_met_20250603T20Z.metbin --nc-out out/orbit39589_s3_stream.nc
 ```
 
 ![Full Pole-to-Pole Orbit 40181 (Sahara Dust): KNMI vs 5-Band Cirrus-Cleaned Without & With ESA Cloud Underlay](assets/orbit40181_full_orbit_4panel.png)
@@ -304,7 +322,12 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
 
 | Flag | Default | Description |
 |---|---|---|
-| `--mode` | `warp6` | `warp6` (6-stream ΔM12), `balanced8` (8-stream ΔM16), `gold10` (10-stream exact) |
+| `--mode` | `warp6` | `warp6` (6-stream ΔM12), `warp4_oss` (4-stream + OSS `4,594 px/s`), `warp6_oss` (6-stream + OSS), `balanced8` (8-stream ΔM16), `gold10` (10-stream exact) |
+| `--selective-5band` | `0` | `1` = adaptive 2-pass router: Fast O2-A across full clear-sky swath, upgrading elevated/bright/high-`χ²` pixels (`~43–53%`) to full 5-Band Joint OE (`1.5–1.8×` speedup) |
+| `--spatial-mrf` | `0` | `1` = 2D bilateral edge-preserving Bayesian MAP spatial coupling on GPU (`< 15 ms`, `0` FP64 ops) |
+| `--cloud-3d-adj` | `0` | `1` = pure-L1B `uv_ler388 > 0.30` 2D bright-cloud solid-angle adjacency correction (`PQF_CLOUD_ADJ_3D`, `< 5 ms`) |
+| `--twolayer` | `0` | `1` = 2-peak vertical aerosol profile decomposition `(z_low, tau_low, z_high, tau_high)` using O2-A `P¹` + BD4 `477 nm O₄` `P²` + UV AAI moments |
+| `--l1b*` / `--ir-*` / `--l2` | *(none)* | Accepts both local paths AND remote `s3://eodata/Sentinel-5P/...` URLs (zero-disk streaming via custom `H5FDregister` + `libcurl` + OpenSSL SigV4 VFD; `DISAMAR_S3_PAGE_MB` sets coalesced page size, default `8` MB) |
 | `--stokes` | `1` | `1` = scalar RT, `3` = polarized `[I, Q, U]` vector RT (de Haan / Hovenier Wigner-$d$) |
 | `--l2` | *(none)* | Omit for pure-L1B standalone mode (native O2-A continuum + band-depth cloud and sunglint screening) |
 | `--cloud` | *(none)* | Optional S5P `L2__CLOUD` NetCDF for external cloud fraction screening in pure-L1B mode |

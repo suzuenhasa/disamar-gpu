@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <chrono>
 #include "met_profiles.hpp"
+#include "s5p_s3_vfd.hpp"
 
 struct StaticBundleHeader {
     uint32_t magic, version, N_hr, N_nom, nc_p, nc_T, K_lut, n_ref;
@@ -238,6 +239,10 @@ struct OrbitIndex {
     float bilayer_refl_min = 0.30f; // Minimum Band-6 continuum reflectance for Aerosol-Above-Cloud mode
     std::vector<float> wl_win;      // [n_gpx * n_ch_win]
     std::vector<float> wl_full;     // [n_gpx * n_ch_full]
+    std::vector<uint8_t> cld_mask;  // [n_scan * n_gpx]: 1 if pure-L1B UV LER_388 > 0.30 (bright cloud deck)
+    std::vector<float> uv_aai_full; // [n_scan * n_gpx]: native pure-L1B UV AAI
+    std::vector<float> sza_full;    // [n_scan * n_gpx]: solar zenith angle (deg)
+    std::vector<float> vza_full;    // [n_scan * n_gpx]: viewing zenith angle (deg)
     std::vector<OrbitPixelMeta> pixels;
 };
 
@@ -255,7 +260,7 @@ inline bool load_band_irradiance_full(
     std::vector<float>& irr_out)
 {
     if (ir_uvn_path.empty() || wl_full.size() != (size_t)n_gpx * n_ch) return false;
-    hid_t fir = H5Fopen(ir_uvn_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t fir = s5p_s3::open_h5_readonly(ir_uvn_path, H5P_DEFAULT);
     if (fir < 0) return false;
     std::string p_w = std::string("/") + band_grp + "/STANDARD_MODE/INSTRUMENT/nominal_wavelength";
     std::string p_e = std::string("/") + band_grp + "/STANDARD_MODE/OBSERVATIONS/irradiance";
@@ -308,7 +313,7 @@ inline bool load_band_irradiance_full(
 inline Band5Index index_band5_l1b(const std::string& l1b_b5_path, float wl_min, float wl_max) {
     Band5Index b5;
     if (l1b_b5_path.empty()) return b5;
-    hid_t f = H5Fopen(l1b_b5_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t f = s5p_s3::open_h5_readonly(l1b_b5_path, H5P_DEFAULT);
     if (f < 0) { fprintf(stderr, "[HDF5-B5] Failed to open Band-5 L1B: %s\n", l1b_b5_path.c_str()); exit(1); }
     hid_t wds = H5Dopen2(f, "/BAND5_RADIANCE/STANDARD_MODE/INSTRUMENT/nominal_wavelength", H5P_DEFAULT);
     if (wds < 0) { fprintf(stderr, "[HDF5-B5] Missing /BAND5_RADIANCE/.../nominal_wavelength\n"); H5Fclose(f); exit(1); }
@@ -365,7 +370,7 @@ inline OrbitIndex index_s5p_orbit(
     idx.cloud_refl_max = cloud_refl_max;
 
     // Open L1B RA_BD6.nc first (always required)
-    hid_t f1 = H5Fopen(l1b_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t f1 = s5p_s3::open_h5_readonly(l1b_path, H5P_DEFAULT);
     if (f1 < 0) { fprintf(stderr, "[HDF5] Failed to open L1B: %s\n", l1b_path.c_str()); exit(1); }
 
     float esd = 1.0f;
@@ -416,7 +421,7 @@ inline OrbitIndex index_s5p_orbit(
     if (!idx.pure_l1b) {
         // ---- Mode A: Paired L1B + L2 AER_LH validation/retrieval ----
         H5Fclose(f1);
-        hid_t f2 = H5Fopen(l2_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        hid_t f2 = s5p_s3::open_h5_readonly(l2_path, H5P_DEFAULT);
         if (f2 < 0) { fprintf(stderr, "[HDF5] Failed to open L2: %s\n", l2_path.c_str()); exit(1); }
 
         std::vector<float> qa, lat, lon, alh_m, sza, vza, saa, vaa, sp_pa, zsurf_m, alb, aod;
@@ -520,7 +525,7 @@ inline OrbitIndex index_s5p_orbit(
         // Optional S5P L2 CLOUD file (--cloud) for independent FRESCO/ROCINN cloud fraction & DEM
         bool has_cloud_file = false, has_cld_sp = false, has_cld_z = false;
         if (!cloud_path.empty()) {
-            hid_t fc = H5Fopen(cloud_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            hid_t fc = s5p_s3::open_h5_readonly(cloud_path, H5P_DEFAULT);
             if (fc >= 0) {
                 int cns = 0, cng = 0;
                 if (read_2d_float_scaled(fc, "/PRODUCT/cloud_fraction", cns, cng, cld_frac) && cns == ns && cng == ng) {
@@ -537,6 +542,10 @@ inline OrbitIndex index_s5p_orbit(
         idx.pixels.reserve((size_t)ns * ng / 3);
         const bool use_uv_aai = (uv_lut && uv_lut->loaded && uv5_refl && uv_nscan == ns && uv_ngpx == ng);
         idx.has_uv_screen = use_uv_aai;
+        idx.cld_mask.assign((size_t)ns * ng, 0);
+        idx.uv_aai_full.assign((size_t)ns * ng, NAN);
+        idx.sza_full = sza;
+        idx.vza_full = vza;
         if (use_uv_aai) {
             // UV LER_388 separates bright Sahara desert sand (dark in UV!) from white clouds -> relax NIR cap!
             idx.cloud_refl_max = std::max(cloud_refl_max, 0.56f);
@@ -579,6 +588,8 @@ inline OrbitIndex index_s5p_orbit(
                     float aai = uv_lut->compute_aai(r354, r388, sz, vz, raa, pm.surf_p_hpa, ler388);
                     pm.uv_aai = aai;
                     pm.uv_ler388 = ler388;
+                    idx.uv_aai_full[k] = aai;
+                    if (ler388 > 0.30f) idx.cld_mask[k] = 1;
                     if (bilayer_mode) {
                         // Pure-L1B Aerosol-Above-Cloud: require bright UV cloud deck AND real absorbing aerosol above it!
                         if (ler388 < 0.30f) { ++n_uv_cloud; continue; }
@@ -771,7 +782,7 @@ inline bool extract_uv5_from_l1b_cpp(
     auto t0 = std::chrono::steady_clock::now();
 
     // 1. Read Band-3 on-orbit solar irradiance [n_gpx3, n_spec] & calibrated_wavelength
-    hid_t fir = H5Fopen(ir_uvn_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t fir = s5p_s3::open_h5_readonly(ir_uvn_path, H5P_DEFAULT);
     if (fir < 0) { fprintf(stderr, "[UV-BD3-CPP] Failed to open IR_UVN: %s\n", ir_uvn_path.c_str()); return false; }
     std::vector<hsize_t> d_e3, d_we3;
     std::vector<float> e3_raw, we3_raw;
@@ -788,7 +799,7 @@ inline bool extract_uv5_from_l1b_cpp(
     // 2. Open Band-3 L1B with 64 MB chunk cache
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
-    hid_t f3 = H5Fopen(l1b_b3_path.c_str(), H5F_ACC_RDONLY, fapl);
+    hid_t f3 = s5p_s3::open_h5_readonly(l1b_b3_path, fapl);
     H5Pclose(fapl);
     if (f3 < 0) { fprintf(stderr, "[UV-BD3-CPP] Failed to open Band-3 L1B: %s\n", l1b_b3_path.c_str()); return false; }
 
@@ -815,7 +826,7 @@ inline bool extract_uv5_from_l1b_cpp(
     int col_off = (n_gpx3 >= 450) ? 2 : 0;
     int n_gpx6  = std::min(448, n_gpx3 - col_off);
     if (!l1b_b6_path.empty()) {
-        hid_t f6 = H5Fopen(l1b_b6_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        hid_t f6 = s5p_s3::open_h5_readonly(l1b_b6_path, H5P_DEFAULT);
         if (f6 >= 0) {
             int ns6 = 0, ng6 = 0;
             std::vector<float> lat6, lon6;
@@ -1147,8 +1158,8 @@ inline void producer_stream_l1b(
 {
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
-    hid_t f1 = H5Fopen(l1b_path.c_str(), H5F_ACC_RDONLY, fapl);
-    hid_t f5 = (!l1b_b5_path.empty() && b5 && b5->has_b5) ? H5Fopen(l1b_b5_path.c_str(), H5F_ACC_RDONLY, fapl) : -1;
+    hid_t f1 = s5p_s3::open_h5_readonly(l1b_path, fapl);
+    hid_t f5 = (!l1b_b5_path.empty() && b5 && b5->has_b5) ? s5p_s3::open_h5_readonly(l1b_b5_path, fapl) : -1;
     H5Pclose(fapl);
     if (f1 < 0) { fprintf(stderr, "[HDF5-prod] Failed to reopen L1B: %s\n", l1b_path.c_str()); exit(1); }
     hid_t d_rad = H5Dopen2(f1, "/BAND6_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", H5P_DEFAULT);

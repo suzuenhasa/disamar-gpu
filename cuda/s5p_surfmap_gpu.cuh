@@ -379,7 +379,7 @@ inline bool extract_bd6_clear_pixels(
 {
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 32 * 1024 * 1024, 0.75);
-    hid_t f = H5Fopen(bd6_path.c_str(), H5F_ACC_RDONLY, fapl);
+    hid_t f = s5p_s3::open_h5_readonly(bd6_path, fapl);
     H5Pclose(fapl);
     if (f < 0) return false;
 

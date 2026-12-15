@@ -159,7 +159,6 @@ __global__ void k_uv5_clearsky_rt(
         Pp = Pc; Pc = Pn_l;
     }
     const float g_aL = get_aer_chi(M_MODES, aer_sp);
-    const float inv_m = 1.0f/muv + 1.0f/mu0, pref = 0.25f/(muv + mu0);
 
     __shared__ float s_tr[N_LAY], s_ch[N_LAY], s_zl[N_LAY+1];
     if (tid < N_LAY) {
@@ -257,9 +256,11 @@ __global__ void k_uv5_clearsky_rt(
                     float ts = sc * ttot, ss = ((1.0f - f) * ssa) / sc;
                     float Pex = (1.0f - af) * P_ray + af * P_hg_a;
                     float Pdm = (f > 0.0f) ? (((1.0f - af) * P_ray + af * shg_a - f * sone) / fmaxf(1e-6f, 1.0f - f)) : P_ray;
-                    re += pref * ssa * Pex * (-expm1f(-ttot*inv_m)) * expf(-fminf(80.0f, cve + cse));
-                    rd += pref * ss  * Pdm * (-expm1f(-ts  *inv_m)) * expf(-fminf(80.0f, cvd + csd));
                     float Ml = s_ch[l];
+                    float inv_ml = 1.0f / muv + Ml;
+                    float pref_l = 0.25f / (mu0 * (1.0f + muv * Ml));
+                    re += pref_l * ssa * Pex * (-expm1f(-ttot*inv_ml)) * expf(-fminf(80.0f, cve + cse));
+                    rd += pref_l * ss  * Pdm * (-expm1f(-ts  *inv_ml)) * expf(-fminf(80.0f, cvd + csd));
                     cve += ttot/muv; cse += ttot*Ml; cvd += ts/muv; csd += ts*Ml;
                 }
                 s_rm_acc += (re - rd);

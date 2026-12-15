@@ -40,6 +40,12 @@ done
 if [[ -n "${HDF5_INC}" && -n "${HDF5_LIB}" ]]; then
   echo "[build] libhdf5 detected: inc=${HDF5_INC} lib=${HDF5_LIB}"
   HDF5_FLAGS=(-DHAVE_HDF5 "-I${HDF5_INC}" "-L${HDF5_LIB}" "-Xlinker" "-rpath,${HDF5_LIB}" -lhdf5_hl -lhdf5 -lz)
+  # Auto-detect libcurl + OpenSSL for native zero-disk s3:// HDF5 VFD streaming
+  if [[ ( -f "${HDF5_INC}/curl/curl.h" || -f "/usr/include/x86_64-linux-gnu/curl/curl.h" || -f "/usr/include/curl/curl.h" ) && \
+        ( -f "/usr/include/openssl/hmac.h" || -f "${HDF5_INC}/openssl/hmac.h" ) ]]; then
+    echo "[build] libcurl + OpenSSL detected: enabling native zero-disk S3 Range HDF5 VFD (-DHAVE_S3_VFD)"
+    HDF5_FLAGS+=(-DHAVE_S3_VFD -lcurl -lcrypto)
+  fi
 else
   echo "[build] WARNING: libhdf5 not found; building without native --l1b/--l2 HDF5 streaming"
 fi

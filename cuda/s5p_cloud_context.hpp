@@ -43,7 +43,7 @@ inline bool read_small_pixel_stats(
     std::vector<float>& sp_cv,
     std::vector<float>& sp_cf)
 {
-    hid_t f = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t f = s5p_s3::open_h5_readonly(path, H5P_DEFAULT);
     if (f < 0) return false;
     if (H5Lexists(f, dset_path, H5P_DEFAULT) <= 0) { H5Fclose(f); return false; }
 
@@ -184,7 +184,7 @@ inline SwathCloudContext build_swath_cloud_context(
     SwathCloudContext out;
 
     // Read full-swath Band-6 geolocation & sun angles FIRST (needed for exact solar normalization!)
-    hid_t f6 = H5Fopen(l1b_b6_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t f6 = s5p_s3::open_h5_readonly(l1b_b6_path, H5P_DEFAULT);
     if (f6 < 0) return out;
     int ns = 0, ng = 0, gns = 0, gng = 0;
     std::vector<float> lat, lon, sza, saa;
@@ -209,7 +209,7 @@ inline SwathCloudContext build_swath_cloud_context(
     bool has_sp3 = false;
     if (!l1b_b3_path.empty()) {
         // Detect Band-3 ng (450 vs 448) so col_off is exact
-        hid_t f3 = H5Fopen(l1b_b3_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        hid_t f3 = s5p_s3::open_h5_readonly(l1b_b3_path, H5P_DEFAULT);
         if (f3 >= 0) {
             if (H5Lexists(f3, "/BAND3_RADIANCE/STANDARD_MODE/OBSERVATIONS/small_pixel_radiance", H5P_DEFAULT) > 0) {
                 hid_t d3 = H5Dopen2(f3, "/BAND3_RADIANCE/STANDARD_MODE/OBSERVATIONS/small_pixel_radiance", H5P_DEFAULT);

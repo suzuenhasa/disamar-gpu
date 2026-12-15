@@ -40,6 +40,8 @@ static constexpr uint32_t PQF_PURE_L1B_SCREEN  = 1u << 5;
 static constexpr uint32_t PQF_VECTOR_RT        = 1u << 6;
 static constexpr uint32_t PQF_BILAYER_AAC      = 1u << 7;
 static constexpr uint32_t PQF_CIRRUS_SUSPECT   = 1u << 8;
+static constexpr uint32_t PQF_SNOW_ICE         = 1u << 9;
+static constexpr uint32_t PQF_CLOUD_ADJ_3D     = 1u << 10;
 
 struct PixelResultRecord {
     int32_t scanline, gpx;
@@ -54,6 +56,7 @@ struct PixelResultRecord {
     float sig_alh_km, sig_aod, sig_A0, sig_A1;
     float ak_alh, ak_aod, dfs;
     float cov4x4[16];
+    float z_low_km = NAN, tau_low = NAN, z_high_km = NAN, tau_high = NAN;
     float qa_val;
     uint32_t pqf;
 };
@@ -193,8 +196,9 @@ inline bool write_cf_netcdf4(
     std::vector<float> v_ssa(N2, NC_FILL_F32), v_dz(N2, NC_FILL_F32);
     std::vector<float> v_cldh(N2, NC_FILL_F32), v_cod(N2, NC_FILL_F32), v_cf(N2, NC_FILL_F32);
     std::vector<float> v_sif687(N2, NC_FILL_F32), v_sif760(N2, NC_FILL_F32);
+    std::vector<float> v_zlow(N2, NC_FILL_F32), v_tlow(N2, NC_FILL_F32), v_zhigh(N2, NC_FILL_F32), v_thigh(N2, NC_FILL_F32);
     std::vector<uint32_t> v_pqf(N2, 0u);
-    bool any_sif = false, any_cf = false;
+    bool any_sif = false, any_cf = false, any_2l = false;
 
     for (const auto& r : recs) {
         if (r.scanline < 0 || r.scanline >= n_scan || r.gpx < 0 || r.gpx >= n_gpx) continue;
@@ -226,6 +230,8 @@ inline bool write_cf_netcdf4(
         }
         if (std::isfinite(r.sif_687_mw) && fabsf(r.sif_687_mw) < 1e4f) { v_sif687[k] = r.sif_687_mw; any_sif = true; }
         if (std::isfinite(r.sif_760_mw) && fabsf(r.sif_760_mw) < 1e4f) { v_sif760[k] = r.sif_760_mw; any_sif = true; }
+        if (std::isfinite(r.z_low_km))  { v_zlow[k]  = r.z_low_km  * 1000.0f; v_tlow[k]  = r.tau_low;  any_2l = true; }
+        if (std::isfinite(r.z_high_km)) { v_zhigh[k] = r.z_high_km * 1000.0f; v_thigh[k] = r.tau_high; any_2l = true; }
         if (std::isfinite(r.op_alh_km) && r.op_alh_km > 0.0f) v_opalh[k] = r.op_alh_km * 1000.0f;
         v_pqf[k]     = r.pqf;
     }
@@ -262,8 +268,14 @@ inline bool write_cf_netcdf4(
         write_3d_f32(g_det, "sif_687_mw", n_scan, n_gpx, v_sif687, d_time, d_scan, d_gpx, "mW m-2 sr-1 nm-1", "Retrieved red solar-induced chlorophyll fluorescence at 687 nm (O2-B)");
         write_3d_f32(g_det, "sif_760_mw", n_scan, n_gpx, v_sif760, d_time, d_scan, d_gpx, "mW m-2 sr-1 nm-1", "Retrieved far-red solar-induced chlorophyll fluorescence at 758 nm (O2-A)");
     }
+    if (any_2l) {
+        write_3d_f32(g_det, "aerosol_low_height",  n_scan, n_gpx, v_zlow,  d_time, d_scan, d_gpx, "m", "2-peak vertical profile: boundary-layer mode height AMSL");
+        write_3d_f32(g_det, "aerosol_low_aod",     n_scan, n_gpx, v_tlow,  d_time, d_scan, d_gpx, "1", "2-peak vertical profile: boundary-layer mode AOD");
+        write_3d_f32(g_det, "aerosol_high_height", n_scan, n_gpx, v_zhigh, d_time, d_scan, d_gpx, "m", "2-peak vertical profile: lofted plume mode height AMSL");
+        write_3d_f32(g_det, "aerosol_high_aod",    n_scan, n_gpx, v_thigh, d_time, d_scan, d_gpx, "1", "2-peak vertical profile: lofted plume mode AOD");
+    }
     write_3d_f32(g_det, "reference_knmi_alh",                n_scan, n_gpx, v_opalh, d_time, d_scan, d_gpx, "m",  "Co-located operational KNMI L2 ALH (when --l2 supplied)");
-    write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt b7=bilayer b8=cirrus_suspect");
+    write_3d_u32(g_det, "processing_quality_flags",       n_scan, n_gpx, v_pqf,   d_time, d_scan, d_gpx, "Bitmask: b0=max_iter b1=high_chi2 b2=low_dfs b3=clipped b4=glint b5=pure_l1b b6=vector_rt b7=bilayer b8=cirrus_suspect b9=snow_ice b10=cloud_adj_3d");
 
     // Compact 5D posterior covariance [1, n_scan, n_gpx, 4, 4] (chunked + zlib -> sparse NaNs compress tiny!)
     {
