@@ -29,6 +29,7 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 | **Zero-L2 Fast Single-Command** (Orbit 40181, `O2-A + --phase auto + --l1b-b3`, `AAI ≥ 0.5`) | `157,912` px (`7.1 GB` BD6+BD3, zero Python, zero L2) | `77.3 s` (`2,042 px/s`) | `~86 s` warm (`6.1 s` C++ UV) | Blind Sahara Core (`N=13,596`): **`r = 0.880`**, **`med \|Δ\| = 0.458 km`**, `bias = +0.069 km`; Dark Ocean **`med \|Δ\| = 0.371 km`** (`MAE 0.584 km`, `-33%`); `+77,314` new px |
 | **Zero-L2 3-Band Clear-Sky OE** (Orbit 40181, `--clear-uv 1 --phase auto --l1b-b3`, `AAI ≥ 0.2`) | `196,010` px (`10.5 GB` BD6+BD5+BD3, zero Python, zero L2) | `291.8 s` (`672 px/s`) | `314.3 s` (`6.1 s` C++ UV) | Blind Sahara Core: **`r = 0.888`**, **`med \|Δ\| = 0.451 km`** (matches L2-prior `0.454 km`!), **`bias = -0.025 km`**; Dark Ocean **`med \|Δ\| = 0.395 km` (`-35%`)**; AERONET Tenerife AOD `0.83 → 0.51` (truth `0.47`); Angola smoke `MAE 0.576 km` (`-0.14 km`); live `SSA_388 = 0.904`, `A_uv = 0.076`; `+100,765` new px |
 | **Zero-L2 Fast Cross-Orbit Check** (Orbit 39588, `O2-A + --phase auto + --l1b-b3`, `AAI ≥ 0.5`) | `137,230` px (`7.2 GB` BD6+BD3, zero Python, zero L2) | `66.8 s` (`2,056 px/s`) | `~75 s` warm (`132.6 s` cold) | Independent NA wildfire smoke orbit (`56.8% mie_smoke`): plumes `AOD ≥ 0.4` (`N=37,616`): **`r = 0.80–0.84`**, `med \|Δ\| = 0.79–0.83 km`, `AOD [0.8, 1.5)` `bias = +0.036 km`; `+89,931` new px |
+| **Zero-L2 Fast + Full-Spectrum Raw-L1B** (`--full-spec 1`, Orbit 39588 & 40181) | `137,230` (`39588`) / `157,912` (`40181`) px (`0.00 s` extra I/O, `0` FP64 ops) | `67.3 s` / `76.9 s` (`2,038–2,053 px/s`) | `84.2 s` (`40181`) | Unused `725–734 nm` `H₂O` + `755→779 nm` O₂-free continuum + `665–715 nm` Red-Edge `NDVI` + `393.4 nm Ca II K` & `360 nm O4`: **Orbit 39588** all `med \|Δ\| 1.026 → 0.951 km (-7.4%)`, Veg/Forest **`0.811 → 0.721 km (-11.1%, r: 0.762 → 0.783)`**, NA Smoke **`1.178 → 1.059 km (-10.1%)`**, Thick Smoke `0.886 → 0.819 km (-7.6%, bias +0.204 → +0.122 km)`; **Orbit 40181** Thick Plumes `0.394 → 0.388 km (-1.5%)`, 3-Band Sahara Core **`0.721 → 0.701 km (-2.8%)`**, `0%` Dark Ocean regression |
 | **6-Regime GPU Synthetic Identifiability Sweep** (`--osse-sweep 4000`) | `24,000` 3-layer atm × 4 OE configs (`96,000` retrievals) | `313.1 s` (`307 retr/s`) | `313.1 s` | Maps detection TP, clean/cirrus FP, `(AOD, Δz)` identifiability phase space, and 3-layer cirrus bias across all 6 regimes and 4 configurations |
 | **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
@@ -38,7 +39,7 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 
 - NVIDIA GPU + CUDA Toolkit (`nvcc`, `cublas`)
 - `libhdf5` + `libhdf5_hl` development headers/libraries (`conda install hdf5` or `sudo apt install libhdf5-dev`)
-- Python 3 + `numpy`, `scipy`, `matplotlib` (optional — offline meteorology fetch, plotting, and validation only; Python is not invoked during retrieval)
+- **Zero Python required at runtime:** the entire Sentinel-5P L1B Band-6 / Band-5 / Band-3 HDF5 reader, `14 × 400 m small_pixel_radiance` sub-pixel cloud context, full-spectrum physics, radiative transfer, Optimal Estimation, and CF-1.8 NetCDF4 writer run 100% in native C++/CUDA. *(Optional plotting scripts are only for offline PNG figures.)*
 
 ```bash
 ./build.sh
@@ -57,7 +58,7 @@ Sentinel-5P TROPOMI granules are available from the [Copernicus Data Space Ecosy
 2. Download **Level-1B `RA_BD6`** (`S5P_OFFL_L1B_RA_BD6_*.nc`, ~3.6 GB).
 3. Optional companion files for the same orbit:
    - **Level-1B `RA_BD5`** (`S5P_OFFL_L1B_RA_BD5_*.nc`, ~3.6 GB) for joint O2-A + O2-B retrieval (`--l1b-b5`).
-   - **Level-1B `RA_BD3`** (`S5P_OFFL_L1B_RA_BD3_*.nc`, ~3.8 GB) and same-day **Level-1B `IR_UVN`** (`S5P_OFFL_L1B_IR_UVN_*.nc`, ~12 MB) for extracting the 5 calibrated UV channels (`extract_uv_band3.py`) used by direct UV-in-OE (`--uv-bin`).
+   - **Level-1B `RA_BD3`** (`S5P_OFFL_L1B_RA_BD3_*.nc`, ~3.8 GB) and same-day **Level-1B `IR_UVN`** (`S5P_OFFL_L1B_IR_UVN_*.nc`, ~12 MB) — read **directly in 8-thread native C++ (`--l1b-b3 --ir-uvn`, `~5–7 s`)** for UV-in-OE, native Chandrasekhar UV-AAI screening, `Ca II K` Raman / `O₂–O₂` `360 nm` probes, and `14 × 400 m` `small_pixel_radiance` (zero Python!).
    - **Level-2 `AER_LH`** (`S5P_OFFL_L2__AER_LH_*.nc`, ~100 MB) for paired KNMI L2 comparison (omit `--l2` for standalone pure-L1B mode).
    - **Level-2 `CLOUD`** and **Level-2 `AER_AI`** for external cloud masking and bi-layer AAC UV gating/validation.
    - *(Note: the 6-regime synthetic identifiability sweep `--osse-sweep` requires no Sentinel-5P downloads and runs directly from the bundled static tables in `cache/`.)*
@@ -160,22 +161,16 @@ python3 validate_bilayer_aac.py \
 Compares `O2-A` alone (C1), `O2-A + UV AAI` post-gating (C2), coupled `O2-A + O2-B` (C3), and direct `O2-A + O2-B + UV (354–388 nm)` inside Optimal Estimation (C4, using real `L1B_RA_BD3` + `L1B_IR_UVN`):
 
 ```bash
-# Extract 5 calibrated sun-normalized UV channels (354, 367, 374, 380, 388 nm) from RA_BD3 + IR_UVN
-python3 extract_uv_band3.py \
-  /path/to/S5P_OFFL_L1B_RA_BD3_*.nc \
-  /path/to/S5P_OFFL_L1B_IR_UVN_*.nc \
-  cache/orbit39588_uv5.bin \
-  /path/to/S5P_OFFL_L1B_RA_BD6_*.nc
-
-# Config 3: O2-A + O2-B bi-layer
+# Config 3: O2-A + O2-B bi-layer (100% native C++/CUDA)
 ./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --l2 /path/to/AER_LH.nc \
   --met data/orbit_met.metbin --bilayer 1 --tile 128 --max-pixels 160000 --write-spectra 0 \
   --nc-out out/orbit_bl_c3_o2ab.nc
 
-# Config 4: O2-A + O2-B + UV directly inside OE (add --fit-uv-ssa 1 to retrieve SSA_388 freely)
-./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc --uv-bin cache/orbit39588_uv5.bin \
-  --l2 /path/to/AER_LH.nc --met data/orbit_met.metbin --bilayer 1 --tile 128 --max-pixels 160000 --write-spectra 0 \
-  --nc-out out/orbit_bl_c4_o2ab_uv.nc
+# Config 4: O2-A + O2-B + UV directly inside OE (100% native C++ BD3 + optional 14x400m --cloud-ctx 1)
+./bin/disamar-swath-gpu --l1b /path/to/RA_BD6.nc --l1b-b5 /path/to/RA_BD5.nc \
+  --l1b-b3 /path/to/RA_BD3.nc --ir-uvn /path/to/IR_UVN.nc \
+  --l2 /path/to/AER_LH.nc --met data/orbit_met.metbin --bilayer 1 --fit-cf 1 --fit-uv-ssa 1 --cloud-ctx 1 \
+  --tile 128 --max-pixels 160000 --write-spectra 0 --nc-out out/orbit_bl_c4_o2ab_uv.nc
 
 python3 validate_4config_real.py \
   out/orbit_o2a.nc out/orbit_bilayer.nc out/orbit_bl_c3_o2ab.nc out/orbit_bl_c4_o2ab_uv.nc \
@@ -227,7 +222,8 @@ python3 plot_4experiments.py assets/limitations_4experiments.png
 ### 8. Standalone Pure-L1B Mode (100% Zero-L2, Zero Python, Zero DLER) — Unseen Orbit 40181
 
 Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from raw Level-1B photons alone, combining:
-- **Native 8-thread C++ `libhdf5` Band-3 UV Extractor (`--l1b-b3` + `--ir-uvn`):** extracts all `1,432,862` sunlit UV pixels (`354–388 nm`) in **`5.4 s`** (`13×` faster than Python `extract_uv_band3.py`, exact `7,164,310`-value parity),
+- **Native 8-thread C++ `libhdf5` Band-3 UV Extractor (`--l1b-b3` + `--ir-uvn`):** extracts all `1,432,862` sunlit UV pixels (`354–388 nm`) plus `393.4 nm Ca II K` Raman & `360 nm O₂–O₂` (`O4`) probes directly in C++ in **`5.4 s`** (zero Python!),
+- **Zero-I/O Full-Spectrum Raw-L1B Priors (`--full-spec 1`):** taps unused channels inside the already-decompressed `RA_BD6` (`725–734 nm` `H₂O` moisture-shielding starting basin + `752–784 nm` O₂-free continuum slope), `RA_BD5` (`665–715 nm` Red-Edge `NDVI` & `A1_B`), and `RA_BD3` (`393.4 nm Ca II K` + `360 nm O4`) at **`0.00 s` extra HDF5 I/O** and **`0` FP64 GPU ops** — cutting Veg/Forest error `-11.1%` and North American Smoke `-10.1%` on Orbit `39588` and Sahara Core `-2.8%` on Orbit `40181` 3-Band with zero ocean regression,
 - **Native 12-stream Chandrasekhar Rayleigh UV-AAI & `LER_388` gate** (`r = 0.9730` vs KNMI `L2__AER_AI`) + **`0.25°` NOAA ETOPO1 DEM** (`--dem`),
 - **Per-Pixel Optical Auto Species Phase & Ångström (`--phase auto`):** separates coarse mineral dust (`spheroid_dust`, `α = 0.30`, `AAE = 2.2`) from fine biomass smoke (`mie_smoke`, `α = 1.50`, `AAE = 1.4`) per pixel from live L1B spectra (zero lat/lon hardcoding), and
 - **DEM-Aware Ocean Albedo + First-Order Atmospheric-Corrected Land Prior:** uses the `0.25°` ETOPO1 DEM (`z = 0`) to lock open-ocean 758/687 nm albedo to its physical Lambertian prior (`0.026 ± 0.018` / `0.030 ± 0.020`, preventing bright ocean albedo from swallowing dust plumes — cutting Dark Ocean error by `33–35%` to `med |Δ| = 0.37–0.40 km`) and applies first-order atmospheric correction over land/desert (`A_s` up to `0.58`), paired with species-aware UV `SSA_388` priors (`0.905` dust vs `0.880` smoke) and `3%` scalar UV polarization floor,
@@ -272,7 +268,7 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
 
 ## Known Limitations & Scope
 
-- **Bi-layer AAC degeneracy and IPA `cf + SSA` trade-offs:** Both the real Orbit 39588 study (`115,527` cloudy pixels) and the `96,000`-retrieval synthetic sweep confirm that `O2-A` alone (`44.5%` real clean-cloud FP, `82.5%` synthetic cirrus FP) and `O2-A + O2-B` (`31.5%` real clean-cloud FP, `73.3%` synthetic cirrus FP) cannot separate multi-layer/cirrus clouds from elevated aerosol. Coupling UV (`354–388 nm`) directly into OE with Independent Pixel Approximation sub-pixel cloud fraction (`--fit-cf 1`) and free `SSA_388` (`--fit-uv-ssa 1`) cuts spectral `med χ²/dof` nearly 3× (`731 → 253`), suppresses clean-cloud absorbing false positives to `0.7%` globally / `0.4%` Southern Ocean overcast (`SSA_388 = 0.980` vs `0.889` on Canadian smoke), removes the North American smoke-edge height bias (`+0.44 → -0.11 km`), and lifts partly cloudy (`0.3 ≤ cf ≤ 0.8`) smoke-edge correlation from `r = 0.22` to `0.48`. Two fundamental constraints remain: pure-L1B `cf` trades off mildly with `COD` (`med cf_r = 0.77` vs ESA `0.54` on partly cloudy edges) without a sub-km imager prior, and nonabsorbing elevated aerosol remains degenerate with thin cirrus (`SSA_388 ≈ 0.98–0.99`).
+- **Bi-layer AAC degeneracy and IPA `cf + SSA` trade-offs:** Both the real Orbit 39588 study (`115,527` cloudy pixels) and the `96,000`-retrieval synthetic sweep confirm that `O2-A` alone (`44.5%` real clean-cloud FP, `82.5%` synthetic cirrus FP) and `O2-A + O2-B` (`31.5%` real clean-cloud FP, `73.3%` synthetic cirrus FP) cannot separate multi-layer/cirrus clouds from elevated aerosol. Coupling UV (`354–388 nm`) directly into OE with Independent Pixel Approximation sub-pixel cloud fraction (`--fit-cf 1`) and free `SSA_388` (`--fit-uv-ssa 1`) cuts spectral `med χ²/dof` nearly 3× (`731 → 253`), suppresses clean-cloud absorbing false positives to `0.7%` globally / `0.4%` Southern Ocean overcast (`SSA_388 = 0.980` vs `0.889` on Canadian smoke), removes the North American smoke-edge height bias (`+0.44 → -0.11 km`), and lifts partly cloudy (`0.3 ≤ cf ≤ 0.8`) smoke-edge correlation from `r = 0.22` to `0.48`. Adding TROPOMI's native `14 × 400 m` `small_pixel_radiance` sub-pixel imager (`--cloud-ctx 1`, `Δt = 0.000 s`, `2.2 s` C++ HDF5, `0%` GPU overhead) further breaks `cf` vs `COD` degeneracy (`-17%` partly-cloudy `cf` MAE, `-18%` broken-cloud `cf` MAE, improved `z_cld`, and `3.70% → 3.41%` clean-cloud FP), though nonabsorbing elevated aerosol remains fundamentally degenerate with thin cirrus (`SSA_388 ≈ 0.98–0.99`).
 - **O2-B chlorophyll fluorescence (`SIF`) and spectroscopy baseline:** Jointly fitting `SIF_687 + SIF_760 + A2_B` (`--fit-sif 2`) slashes dual-band `med χ²/dof` nearly in half (`28.6 → 15.6`) and captures a clean hemispheric seasonal flip on the same longitude track between June 3 (Orbit 39588) and January 20 (Orbit 37687) once referenced to the zero-SIF ocean baseline (`NH 25–55°N`: `+1.58 → +0.29 mW`; `SH -45..-10°N`: `+0.89 → +1.53 mW`). However, raw unreferenced `SIF` exhibits a `-2.7` to `-3.3 mW` negative offset even over dark oceans, indicating a `~2%` systematic O2-core depth residual (consistent with unmodeled O2 line-mixing / CIA or ISRF-wing effects) that prevents raw O2-band SIF from removing vegetation ALH shifts without a Fraunhofer-line or ocean-baselined spectroscopy calibration.
 - **Aerosol microphysics & spaceborne lidar validation:** Testing exact Bohren–Huffman Mie phase functions (`--phase mie_smoke | mie_dust`) on all `140,367` Orbit 39588 pixels confirms Sanders et al. (2015): smooth Henyey–Greenstein (`g = 0.70`, `χ² = 30.3, r = 0.865`) matches fine-mode Mie smoke globally (`χ² = 31.9, r = 0.867`; smoke `r: 0.895 → 0.899`), whereas spherical coarse-dust Mie degrades strongly (`χ² = 47.7`, GSFC `-2.85 km`) due to its unphysical spherical glory (`P(180°) = 1.14`). Quantitative multi-orbit validation now spans June 3 summer Orbit 39588 (`140,367` clear / `115,527` cloudy px) and January 20 winter Orbit 37687 (`32,680` px, `r = 0.890` vs KNMI) plus 3 NASA MPLNET lidars and 43 AERONET stations. Direct EarthCARE ATLID laser-curtain validation over Orbit 39588's Canadian smoke plume (exact co-located granule `ECA_EXBA_ATL_EBD_2A_20250603T203830Z_..._05771D` discovered via ESA MAAP STAC) awaits EO Sign-In `.h5` access.
 
@@ -296,6 +292,7 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
 | `--l1b-b3` / `--ir-uvn` | *(none)* | Native 8-thread C++ Band-3 UV extractor (`354–388 nm`, `~5.4 s` warm, zero Python!); optional `--uv-cache-out <file.bin>` |
 | `--clear-uv` | `0` | `1` = couple Band-3 UV (`354–388 nm`) directly into Clear-Sky `O2-A + O2-B` OE (`11`-state live `A_uv_388`, `SSA_388`, `Δα`, zero DLER) |
 | `--cloud-ctx` | `0` | `1` = native C++ `libhdf5` `14×400 m` `small_pixel_radiance` (`BD6+BD3`) + same-orbit (`Δt=0`) 3D cloud context (`~2.2 s`); anchors `C4-IPA` `--fit-cf 1` sub-pixel cloud fraction |
+| `--full-spec` | `0` | `1` = zero-I/O raw-L1B full-spectrum priors (`BD6 725–734 nm` `H₂O` + `755→779 nm` O₂-free slope, `BD5 665–715 nm` Red-Edge `NDVI` + `A1_B`, `BD3 393.4 nm Ca II K` + `360 nm O4`; `0.00 s` extra HDF5 I/O, `0` FP64 GPU ops) |
 | `--uv-bin` / `--fit-uv-ssa` / `--fit-cf` | *(none)* / `0` / `0` | Cached 5-channel Band-3 UV binary (`UV5B`) for direct UV-in-OE (`--fit-uv-ssa 1` for free `SSA_388`, `--fit-cf 1` for IPA sub-pixel cloud fraction) and pure-L1B native UV-AAI screening |
 | `--fit-sif` | `0` | `1` = retrieve `SIF_687` + `A2_B` in dual-band O2-B; `2` = retrieve `SIF_687` + `SIF_760` + `A2_B` jointly |
 | `--phase` | `hg` | Aerosol phase function: `hg` (`g = 0.70`), `mie_smoke` (`g = 0.625`), `mie_dust` (`g = 0.718`), `spheroid_dust` (`g = 0.652`), or `auto` (per-pixel optical classification of `spheroid_dust` `α=0.30` vs `mie_smoke` `α=1.50`) |

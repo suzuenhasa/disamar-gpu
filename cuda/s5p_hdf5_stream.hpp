@@ -236,14 +236,73 @@ struct OrbitIndex {
     float cloud_depth_max = 0.62f;  // Native O2-A core/continuum ratio screen for high clouds
     float bilayer_refl_min = 0.30f; // Minimum Band-6 continuum reflectance for Aerosol-Above-Cloud mode
     std::vector<float> wl_win;      // [n_gpx * n_ch_win]
+    std::vector<float> wl_full;     // [n_gpx * n_ch_full]
     std::vector<OrbitPixelMeta> pixels;
 };
 
 struct Band5Index {
     bool has_b5 = false;
     int n_gpx = 0, n_ch_full = 0, ch0 = 0, ch1 = 0, n_ch_win = 0;
-    std::vector<float> wl_win; // [n_gpx * n_ch_win]
+    std::vector<float> wl_win;      // [n_gpx * n_ch_win]
+    std::vector<float> wl_full;     // [n_gpx * n_ch_full]
 };
+
+// Load full 497-channel raw solar irradiance from L1B_IR_UVN (interpolated per row onto nominal_wavelength)
+inline bool load_band_irradiance_full(
+    const std::string& ir_uvn_path, const char* band_grp,
+    const std::vector<float>& wl_full, int n_gpx, int n_ch,
+    std::vector<float>& irr_out)
+{
+    if (ir_uvn_path.empty() || wl_full.size() != (size_t)n_gpx * n_ch) return false;
+    hid_t fir = H5Fopen(ir_uvn_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (fir < 0) return false;
+    std::string p_w = std::string("/") + band_grp + "/STANDARD_MODE/INSTRUMENT/nominal_wavelength";
+    std::string p_e = std::string("/") + band_grp + "/STANDARD_MODE/OBSERVATIONS/irradiance";
+    if (H5Lexists(fir, p_w.c_str(), H5P_DEFAULT) <= 0 || H5Lexists(fir, p_e.c_str(), H5P_DEFAULT) <= 0) {
+        H5Fclose(fir); return false;
+    }
+    hid_t dw = H5Dopen2(fir, p_w.c_str(), H5P_DEFAULT);
+    hid_t de = H5Dopen2(fir, p_e.c_str(), H5P_DEFAULT);
+    hid_t sw = H5Dget_space(dw);
+    hsize_t wd[4] = {0}; int ndw = H5Sget_simple_extent_ndims(sw);
+    H5Sget_simple_extent_dims(sw, wd, nullptr);
+    int ir_ng = (ndw == 3) ? (int)wd[1] : (int)wd[0];
+    int ir_nc = (ndw == 3) ? (int)wd[2] : (int)wd[1];
+    std::vector<float> we_raw((size_t)ir_ng * ir_nc), ee_raw((size_t)ir_ng * ir_nc);
+    H5Dread(dw, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, we_raw.data());
+    H5Dread(de, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, ee_raw.data());
+    H5Sclose(sw); H5Dclose(dw); H5Dclose(de); H5Fclose(fir);
+
+    irr_out.assign((size_t)n_gpx * n_ch, 0.0f);
+    std::vector<float> wx, ex; wx.reserve(ir_nc); ex.reserve(ir_nc);
+    for (int g = 0; g < n_gpx; ++g) {
+        int gir = std::min(ir_ng - 1, g);
+        const float* wg = wl_full.data() + (size_t)g * n_ch;
+        const float* we = we_raw.data()  + (size_t)gir * ir_nc;
+        const float* ee = ee_raw.data()  + (size_t)gir * ir_nc;
+        wx.clear(); ex.clear();
+        for (int c = 0; c < ir_nc; ++c) {
+            if (std::isfinite(we[c]) && std::isfinite(ee[c]) && ee[c] > 0.0f && ee[c] < 1e10f) {
+                wx.push_back(we[c]); ex.push_back(ee[c]);
+            }
+        }
+        float* dst = irr_out.data() + (size_t)g * n_ch;
+        if (wx.size() >= 2) {
+            for (int c = 0; c < n_ch; ++c) {
+                float w = wg[c];
+                if (w <= wx.front()) dst[c] = ex.front();
+                else if (w >= wx.back()) dst[c] = ex.back();
+                else {
+                    auto it = std::lower_bound(wx.begin(), wx.end(), w);
+                    size_t i1 = (size_t)(it - wx.begin()), i0 = (i1 > 0) ? (i1 - 1) : 0;
+                    float t = (w - wx[i0]) / fmaxf(1e-7f, wx[i1] - wx[i0]);
+                    dst[c] = (1.0f - t) * ex[i0] + t * ex[i1];
+                }
+            }
+        }
+    }
+    return true;
+}
 
 inline Band5Index index_band5_l1b(const std::string& l1b_b5_path, float wl_min, float wl_max) {
     Band5Index b5;
@@ -282,6 +341,7 @@ inline Band5Index index_band5_l1b(const std::string& l1b_b5_path, float wl_min, 
                wl_full.data() + (size_t)g * wch + b5.ch0,
                (size_t)b5.n_ch_win * sizeof(float));
     }
+    b5.wl_full = std::move(wl_full);
     printf("[S5P-HDF5-B5] Indexed Band-5 L1B: %d gpx, O2-B win [%d..%d) = %d ch from %s\n",
            wgpx, b5.ch0, b5.ch1, b5.n_ch_win, l1b_b5_path.c_str());
     return b5;
@@ -348,6 +408,8 @@ inline OrbitIndex index_s5p_orbit(
                wl_full.data() + (size_t)g * wch + idx.ch0,
                (size_t)idx.n_ch_win * sizeof(float));
     }
+
+    idx.wl_full = std::move(wl_full);
 
     int ns = 0, ng = 0;
     if (!idx.pure_l1b) {
@@ -564,6 +626,7 @@ struct PinnedOrbitTile {
     uint8_t *raw_ql = nullptr;
     float *raw_rad_b5 = nullptr, *raw_ndb_b5 = nullptr;
     uint8_t *raw_ql_b5 = nullptr;
+    float *aux_spec = nullptr; // [P_TILE * 6]: r755, a1_obs(755->779), tau_h2o(725-734), r670, r710, ndvi
 };
 
 struct TileRing {
@@ -690,7 +753,8 @@ inline bool extract_uv5_from_l1b_cpp(
     int& uv_ngpx_out,
     std::vector<float>& refl_out,
     std::vector<float>& sig_out,
-    const std::string& uv_cache_out = "")
+    const std::string& uv_cache_out = "",
+    std::vector<float>* uv_probe_out = nullptr)
 {
     constexpr int N_UV_CH = 5;
     static constexpr float UV_WL_TARGETS[N_UV_CH] = {354.0f, 367.0f, 374.0f, 380.0f, 388.0f};
@@ -785,6 +849,8 @@ inline bool extract_uv5_from_l1b_cpp(
     std::vector<float> e3_sub((size_t)n_gpx6 * n_spec, 0.0f);
     std::vector<int> ch_lo((size_t)n_gpx6 * N_UV_CH, 0);
     std::vector<int> ch_hi((size_t)n_gpx6 * N_UV_CH, 0);
+    struct UvProbeWin { int kc0, kc1, kl0, kl1, kr0, kr1, o4c0, o4c1, o4l0, o4l1, o4r0, o4r1; };
+    std::vector<UvProbeWin> pwin(n_gpx6);
     std::vector<float> wx_ok, ex_ok;
     wx_ok.reserve(ir_nspec); ex_ok.reserve(ir_nspec);
 
@@ -833,6 +899,18 @@ inline bool extract_uv5_from_l1b_cpp(
             ch_lo[(size_t)g6 * N_UV_CH + iw] = lo;
             ch_hi[(size_t)g6 * N_UV_CH + iw] = hi + 1;
         }
+        auto find_rng = [&](float w0, float w1, int& a, int& b) {
+            a = n_spec; b = -1;
+            for (int c = 0; c < n_spec; ++c) if (wg[c] >= w0 && wg[c] <= w1) { if (c < a) a = c; if (c > b) b = c; }
+            if (a > b) { a = 0; b = 0; } else { b += 1; }
+        };
+        auto& pw = pwin[g6];
+        find_rng(392.9f, 393.9f, pw.kc0,  pw.kc1);
+        find_rng(390.2f, 391.5f, pw.kl0,  pw.kl1);
+        find_rng(398.0f, 399.5f, pw.kr0,  pw.kr1);
+        find_rng(358.5f, 362.5f, pw.o4c0, pw.o4c1);
+        find_rng(352.5f, 355.0f, pw.o4l0, pw.o4l1);
+        find_rng(366.5f, 369.0f, pw.o4r0, pw.o4r1);
     }
 
     // 5. Open Band-3 radiance/noise/quality datasets & stream sunlit chunks across 8 threads
@@ -858,6 +936,7 @@ inline bool extract_uv5_from_l1b_cpp(
     size_t uv_tot = (size_t)n_scan * n_gpx6 * N_UV_CH;
     refl_out.assign(uv_tot, NAN);
     sig_out.assign(uv_tot, 1.0f);
+    if (uv_probe_out) uv_probe_out->assign((size_t)n_scan * n_gpx6 * 2, NAN);
 
     // Collect sunlit scanlines (any across-track pixel with SZA < 80 deg)
     std::vector<int> sunlit_scans;
@@ -884,6 +963,7 @@ inline bool extract_uv5_from_l1b_cpp(
         const float* sz_row = sza3.data() + (size_t)sc * n_gpx3 + col_off;
         float* dst_r = refl_out.data() + (size_t)sc * n_gpx6 * N_UV_CH;
         float* dst_s = sig_out.data()  + (size_t)sc * n_gpx6 * N_UV_CH;
+        float* dst_p = uv_probe_out ? (uv_probe_out->data() + (size_t)sc * n_gpx6 * 2) : nullptr;
         for (int g6 = 0; g6 < n_gpx6; ++g6) {
             float sz = sz_row[g6];
             if (!(std::isfinite(sz) && sz >= 0.0f && sz < 80.0f)) continue;
@@ -918,6 +998,31 @@ inline bool extract_uv5_from_l1b_cpp(
                     sm = hypotf(sm, 0.01f * fmaxf(rm, 0.05f));
                     dst_r[(size_t)g6 * N_UV_CH + iw] = rm;
                     dst_s[(size_t)g6 * N_UV_CH + iw] = sm;
+                }
+            }
+            if (dst_p) {
+                const auto& pw = pwin[g6];
+                auto mean_r = [&](int a, int b) -> float {
+                    float sr = 0.0f; int cn = 0;
+                    for (int c = a; c < b; ++c) {
+                        if (rr[c] > 0.0f && rr[c] < 1e20f && rq[c] >= 50 && re[c] > 0.0f) { sr += rr[c] * (scale / re[c]); ++cn; }
+                    }
+                    return (cn > 0) ? (sr / (float)cn) : -1.0f;
+                };
+                float kmax = -1.0f;
+                for (int c = pw.kc0; c < pw.kc1; ++c) {
+                    if (rr[c] > 0.0f && rr[c] < 1e20f && rq[c] >= 50 && re[c] > 0.0f) {
+                        float v = rr[c] * (scale / re[c]); if (v > kmax) kmax = v;
+                    }
+                }
+                float kl = mean_r(pw.kl0, pw.kl1), kr = mean_r(pw.kr0, pw.kr1);
+                if (kmax > 0.0f && kl > 0.0f && kr > 0.0f) {
+                    dst_p[(size_t)g6 * 2 + 0] = kmax / (0.5f * (kl + kr)) - 1.0f; // Ca II K 393.4nm Raman Ring ratio
+                }
+                float o4c = mean_r(pw.o4c0, pw.o4c1), o4l = mean_r(pw.o4l0, pw.o4l1), o4r = mean_r(pw.o4r0, pw.o4r1);
+                if (o4c > 0.0f && o4l > 0.0f && o4r > 0.0f) {
+                    float o4b = 0.5f * (o4l + o4r);
+                    dst_p[(size_t)g6 * 2 + 1] = -logf(fminf(1.5f, fmaxf(0.5f, o4c / fmaxf(1e-4f, o4b))));
                 }
             }
         }
@@ -1030,7 +1135,8 @@ inline bool extract_uv5_from_l1b_cpp(
 
 inline void producer_stream_l1b(
     const std::string& l1b_path, const OrbitIndex& idx, float solar_758_ref, int P_TILE, TileRing* ring,
-    const std::string& l1b_b5_path = "", const Band5Index* b5 = nullptr)
+    const std::string& l1b_b5_path = "", const Band5Index* b5 = nullptr,
+    bool full_spec = false, const std::vector<float>* irr6_full = nullptr, const std::vector<float>* irr5_full = nullptr)
 {
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
@@ -1117,6 +1223,43 @@ inline void producer_stream_l1b(
     std::vector<float>   batch5_rad(use_fast_chunk5 ? (size_t)BATCH_SC * b5->n_gpx * ncw5 : 0);
     std::vector<float>   batch5_ndb(use_fast_chunk5 ? (size_t)BATCH_SC * b5->n_gpx * ncw5 : 0);
     std::vector<uint8_t> batch5_ql (use_fast_chunk5 ? (size_t)BATCH_SC * b5->n_gpx * ncw5 : 0);
+
+    // Zero-extra-I/O full-spectrum raw-L1B extraction windows (725-734nm H2O, 752-757.5nm & 774-784nm O2-free cont, 665-678nm Red, 705-715nm Red-Edge)
+    const bool do_aux6 = full_spec && use_fast_chunk && irr6_full && irr6_full->size() == (size_t)ng * ns_spec && idx.wl_full.size() == (size_t)ng * ns_spec;
+    const bool do_aux5 = full_spec && use_fast_chunk5 && irr5_full && b5 && irr5_full->size() == (size_t)b5->n_gpx * ns_spec5 && b5->wl_full.size() == (size_t)b5->n_gpx * ns_spec5;
+    struct Aux6Win { int h0, h1, c0, c1, f0, f1; };
+    struct Aux5Win { int r0, r1, e0, e1; };
+    std::vector<Aux6Win> aux6_win(do_aux6 ? ng : 0);
+    std::vector<Aux5Win> aux5_win(do_aux5 ? b5->n_gpx : 0);
+    if (do_aux6) {
+        for (int g = 0; g < ng; ++g) {
+            const float* wg = idx.wl_full.data() + (size_t)g * ns_spec;
+            auto fr = [&](float w0, float w1, int& a, int& b_out) {
+                a = ns_spec; b_out = -1;
+                for (int c = 0; c < ns_spec; ++c) if (wg[c] >= w0 && wg[c] <= w1) { if (c < a) a = c; if (c > b_out) b_out = c; }
+                if (a > b_out) { a = 0; b_out = 0; } else { b_out += 1; }
+            };
+            fr(725.0f, 734.0f, aux6_win[g].h0, aux6_win[g].h1);
+            fr(752.0f, 757.5f, aux6_win[g].c0, aux6_win[g].c1);
+            fr(774.0f, 784.0f, aux6_win[g].f0, aux6_win[g].f1);
+        }
+    }
+    if (do_aux5) {
+        for (int g = 0; g < b5->n_gpx; ++g) {
+            const float* wg = b5->wl_full.data() + (size_t)g * ns_spec5;
+            auto fr = [&](float w0, float w1, int& a, int& b_out) {
+                a = ns_spec5; b_out = -1;
+                for (int c = 0; c < ns_spec5; ++c) if (wg[c] >= w0 && wg[c] <= w1) { if (c < a) a = c; if (c > b_out) b_out = c; }
+                if (a > b_out) { a = 0; b_out = 0; } else { b_out += 1; }
+            };
+            fr(665.0f, 678.0f, aux5_win[g].r0, aux5_win[g].r1);
+            fr(705.0f, 715.0f, aux5_win[g].e0, aux5_win[g].e1);
+        }
+    }
+    std::vector<float> batch_aux6(do_aux6 ? (size_t)BATCH_SC * ng * 3 : 0, -1.0f);
+    std::vector<float> batch_aux5(do_aux5 ? (size_t)BATCH_SC * b5->n_gpx * 2 : 0, -1.0f);
+    const float* cur_aux6 = nullptr;
+    const float* cur_aux5 = nullptr;
     int batch_sc_ids[BATCH_SC];
     for (int i = 0; i < BATCH_SC; ++i) batch_sc_ids[i] = -1;
     int batch_n = 0;
@@ -1251,6 +1394,22 @@ inline void producer_stream_l1b(
                                     for (int c = 0; c < ncw; ++c)
                                         dst_n[dbase + c] = (float)src_n[sbase + c];
                                 }
+                                if (do_aux6) {
+                                    const float* sr_g = src_r + (size_t)g * ns_spec;
+                                    const uint8_t* sq_g = src_q + (size_t)g * ns_spec;
+                                    const float* ir_g = irr6_full->data() + (size_t)g * ns_spec;
+                                    auto m_ie = [&](int a, int b_end) -> float {
+                                        float s = 0.0f; int cn = 0;
+                                        for (int c = a; c < b_end; ++c) {
+                                            if (sq_g[c] >= 50 && sr_g[c] > 0.0f && sr_g[c] < 1e20f && ir_g[c] > 0.0f) { s += sr_g[c] / ir_g[c]; ++cn; }
+                                        }
+                                        return (cn > 0) ? (s / (float)cn) : -1.0f;
+                                    };
+                                    float* adst = batch_aux6.data() + ((size_t)k * ng + g) * 3;
+                                    adst[0] = m_ie(aux6_win[g].h0, aux6_win[g].h1); // H2O 725-734nm I/E0
+                                    adst[1] = m_ie(aux6_win[g].c0, aux6_win[g].c1); // Cont 752-757.5nm I/E0
+                                    adst[2] = m_ie(aux6_win[g].f0, aux6_win[g].f1); // Far-red 774-784nm I/E0
+                                }
                             }
                         }
                     }
@@ -1278,6 +1437,21 @@ inline void producer_stream_l1b(
                                 } else {
                                     for (int c = 0; c < ncw5; ++c)
                                         dst_n[dbase + c] = (float)src_n[sbase + c];
+                                }
+                                if (do_aux5) {
+                                    const float* sr_g = src_r + (size_t)g * ns_spec5;
+                                    const uint8_t* sq_g = src_q + (size_t)g * ns_spec5;
+                                    const float* ir_g = irr5_full->data() + (size_t)g * ns_spec5;
+                                    auto m_ie = [&](int a, int b_end) -> float {
+                                        float s = 0.0f; int cn = 0;
+                                        for (int c = a; c < b_end; ++c) {
+                                            if (sq_g[c] >= 50 && sr_g[c] > 0.0f && sr_g[c] < 1e20f && ir_g[c] > 0.0f) { s += sr_g[c] / ir_g[c]; ++cn; }
+                                        }
+                                        return (cn > 0) ? (s / (float)cn) : -1.0f;
+                                    };
+                                    float* adst = batch_aux5.data() + ((size_t)k * ng5 + g) * 2;
+                                    adst[0] = m_ie(aux5_win[g].r0, aux5_win[g].r1); // Red 665-678nm I/E0
+                                    adst[1] = m_ie(aux5_win[g].e0, aux5_win[g].e1); // Red-Edge 705-715nm I/E0
                                 }
                             }
                         }
@@ -1320,11 +1494,13 @@ inline void producer_stream_l1b(
                 cur_rad = batch_rad.data() + boff;
                 cur_ndb = batch_ndb.data() + boff;
                 cur_ql  = batch_ql.data()  + boff;
+                cur_aux6 = do_aux6 ? (batch_aux6.data() + (size_t)batch_pos * ng * 3) : nullptr;
                 if (use_fast_chunk5) {
                     size_t b5off = (size_t)batch_pos * b5->n_gpx * ncw5;
                     cur5_rad = batch5_rad.data() + b5off;
                     cur5_ndb = batch5_ndb.data() + b5off;
                     cur5_ql  = batch5_ql.data()  + b5off;
+                    cur_aux5 = do_aux5 ? (batch_aux5.data() + (size_t)batch_pos * b5->n_gpx * 2) : nullptr;
                     loaded_sc5 = sc;
                 }
                 loaded_sc = sc;
@@ -1335,6 +1511,8 @@ inline void producer_stream_l1b(
         cur_rad = blk_rad.data();
         cur_ndb = blk_ndb.data();
         cur_ql  = blk_ql.data();
+        cur_aux6 = nullptr;
+        cur_aux5 = nullptr;
         loaded_sc = sc;
     };
     auto ensure_scan5 = [&](int sc) {
@@ -1453,6 +1631,34 @@ inline void producer_stream_l1b(
                 memcpy(sl.raw_rad_b5 + d5, cur5_rad + s5, (size_t)ncw5 * sizeof(float));
                 memcpy(sl.raw_ndb_b5 + d5, cur5_ndb + s5, (size_t)ncw5 * sizeof(float));
                 memcpy(sl.raw_ql_b5  + d5, cur5_ql  + s5, (size_t)ncw5 * sizeof(uint8_t));
+            }
+            if (sl.aux_spec) {
+                float* ax = sl.aux_spec + (size_t)filled * 6;
+                ax[0] = -1.0f; ax[1] = 0.0f; ax[2] = -1.0f; ax[3] = -1.0f; ax[4] = -1.0f; ax[5] = -99.0f;
+                if (cur_aux6) {
+                    float mu0 = fmaxf(0.10f, cosf(pm.sza * 0.01745329252f));
+                    float muv = fmaxf(0.15f, cosf(pm.vza * 0.01745329252f));
+                    float amf = 1.0f / mu0 + 1.0f / muv;
+                    float sc_r = 3.14159265359f * idx.dau2 / mu0;
+                    const float* a6 = cur_aux6 + (size_t)pm.gpx * 3;
+                    if (a6[1] > 0.0f && a6[2] > 0.0f) {
+                        float r729 = a6[0] * sc_r, r755 = a6[1] * sc_r, r779 = a6[2] * sc_r;
+                        ax[0] = r755;
+                        ax[1] = 0.25f * (r779 - r755); // Exact 6nm-normalized O2-free continuum slope (755->779nm)
+                        if (r729 > 0.0f) {
+                            ax[2] = -logf(fminf(1.2f, fmaxf(0.05f, r729 / fmaxf(1e-4f, r755)))) / amf; // AMF-norm H2O tau!
+                        }
+                        if (cur_aux5) {
+                            const float* a5 = cur_aux5 + (size_t)pm.gpx * 2;
+                            if (a5[0] > 0.0f && a5[1] > 0.0f) {
+                                float r670 = a5[0] * sc_r, r710 = a5[1] * sc_r;
+                                ax[3] = r670;
+                                ax[4] = r710;
+                                ax[5] = (r755 - r670) / fmaxf(1e-4f, r755 + r670); // Exact zero-L2 NDVI!
+                            }
+                        }
+                    }
+                }
             }
             ++filled;
         }
