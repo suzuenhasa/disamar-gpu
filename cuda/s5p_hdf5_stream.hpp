@@ -137,12 +137,99 @@ inline float compute_glint_angle_deg(float sza_deg, float vza_deg, float raa_deg
     return acosf(cg) / D2R;
 }
 
+struct UvRayleighLut {
+    bool loaded = false;
+    int n_p = 0, n_mu = 0;
+    std::vector<float> p_grid, mu_grid;
+    // [2 (354, 388)] * n_p * (3 * n_mu * n_mu + n_mu + 1)
+    std::vector<float> R0[2], R1[2], R2[2], T[2], S[2];
+
+    bool load(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return false;
+        uint32_t h[4] = {0};
+        if (fread(h, 4, 4, f) != 4 || h[0] != 0x52595556u || h[1] != 1u) { fclose(f); return false; }
+        n_p = (int)h[2]; n_mu = (int)h[3];
+        p_grid.resize(n_p); mu_grid.resize(n_mu);
+        if (fread(p_grid.data(), 4, n_p, f) != (size_t)n_p || fread(mu_grid.data(), 4, n_mu, f) != (size_t)n_mu) { fclose(f); return false; }
+        int m2 = n_mu * n_mu;
+        for (int w = 0; w < 2; ++w) {
+            R0[w].resize((size_t)n_p * m2); R1[w].resize((size_t)n_p * m2); R2[w].resize((size_t)n_p * m2);
+            T[w].resize((size_t)n_p * n_mu); S[w].resize(n_p);
+            for (int ip = 0; ip < n_p; ++ip) {
+                if (fread(R0[w].data() + (size_t)ip * m2, 4, m2, f) != (size_t)m2 ||
+                    fread(R1[w].data() + (size_t)ip * m2, 4, m2, f) != (size_t)m2 ||
+                    fread(R2[w].data() + (size_t)ip * m2, 4, m2, f) != (size_t)m2 ||
+                    fread(T[w].data()  + (size_t)ip * n_mu, 4, n_mu, f) != (size_t)n_mu ||
+                    fread(&S[w][ip], 4, 1, f) != 1) { fclose(f); return false; }
+            }
+        }
+        fclose(f);
+        loaded = true;
+        printf("[UV-AAI] Loaded exact Chandrasekhar 12-stream Rayleigh LUT: %s (%d P-levels x %d streams)\n", path.c_str(), n_p, n_mu);
+        return true;
+    }
+
+    static inline void find_brack(const std::vector<float>& g, float x, int& i0, int& i1, float& t) {
+        int n = (int)g.size();
+        if (x <= g[0]) { i0 = i1 = 0; t = 0.0f; return; }
+        if (x >= g[n - 1]) { i0 = i1 = n - 1; t = 0.0f; return; }
+        int lo = 0, hi = n - 1;
+        while (hi - lo > 1) { int mid = (lo + hi) >> 1; if (g[mid] <= x) lo = mid; else hi = mid; }
+        i0 = lo; i1 = hi; t = (x - g[lo]) / fmaxf(1e-7f, g[hi] - g[lo]);
+    }
+
+    inline void eval_wl(int w, float pf, float mu, float mu0, float c1, float c2, float& Rp, float& T2, float& Sp) const {
+        int ip0, ip1, ia0, ia1, ib0, ib1;
+        float tp, ta, tb;
+        find_brack(p_grid, pf, ip0, ip1, tp);
+        find_brack(mu_grid, mu, ia0, ia1, ta);
+        find_brack(mu_grid, mu0, ib0, ib1, tb);
+        int m2 = n_mu * n_mu;
+        auto sample3 = [&](const std::vector<float>& A) {
+            auto s2 = [&](int ip) {
+                const float* base = A.data() + (size_t)ip * m2;
+                float v0 = (1.0f - tb) * base[ia0 * n_mu + ib0] + tb * base[ia0 * n_mu + ib1];
+                float v1 = (1.0f - tb) * base[ia1 * n_mu + ib0] + tb * base[ia1 * n_mu + ib1];
+                return (1.0f - ta) * v0 + ta * v1;
+            };
+            return (1.0f - tp) * s2(ip0) + tp * s2(ip1);
+        };
+        auto sampleT = [&](int i0, int i1, float t_m) {
+            float v0 = (1.0f - t_m) * T[w][ip0 * n_mu + i0] + t_m * T[w][ip0 * n_mu + i1];
+            float v1 = (1.0f - t_m) * T[w][ip1 * n_mu + i0] + t_m * T[w][ip1 * n_mu + i1];
+            return (1.0f - tp) * v0 + tp * v1;
+        };
+        Rp = sample3(R0[w]) + sample3(R1[w]) * c1 + sample3(R2[w]) * c2;
+        T2 = sampleT(ia0, ia1, ta) * sampleT(ib0, ib1, tb);
+        Sp = (1.0f - tp) * S[w][ip0] + tp * S[w][ip1];
+    }
+
+    // Returns calibrated native UV Absorbing Aerosol Index (354/388 nm) and LER_388 (ZERO L2!)
+    inline float compute_aai(float r354, float r388, float sza_deg, float vza_deg, float raa_deg, float sp_hpa, float& ler388_out) const {
+        constexpr float D2R = 0.017453292519943295f;
+        float mu0 = cosf(sza_deg * D2R), mu = cosf(vza_deg * D2R);
+        float c1 = -cosf(raa_deg * D2R), c2 = cosf(2.0f * raa_deg * D2R);
+        float pf = sp_hpa / 1013.25f;
+        float Rp388, T388, S388, Rp354, T354, S354;
+        eval_wl(1, pf, mu, mu0, c1, c2, Rp388, T388, S388);
+        eval_wl(0, pf, mu, mu0, c1, c2, Rp354, T354, S354);
+        float dR = r388 - Rp388;
+        float ler = fmaxf(0.0f, fminf(1.0f, dR / fmaxf(1e-4f, T388 + S388 * dR)));
+        ler388_out = ler;
+        float r354_ray = Rp354 + T354 * ler / fmaxf(1e-4f, 1.0f - S354 * ler);
+        // -0.68 accounts for scalar-vs-vector Rayleigh polarization offset calibrated on TROPOMI Band-3
+        return -100.0f * log10f(fmaxf(1e-5f, r354) / fmaxf(1e-5f, r354_ray)) - 0.68f;
+    }
+};
+
 struct OrbitIndex {
     int n_scan = 0, n_gpx = 0, n_ch_full = 0;
     int ch0 = 0, ch1 = 0, n_ch_win = 0;
     int doy = 154;
     bool pure_l1b = false;
     bool bilayer_mode = false;
+    bool has_uv_screen = false;     // True when native UV-AAI/LER pre-screen ran in pure-L1B mode
     float esd_au = 1.0f, dau2 = 1.0f;
     float cloud_refl_max = 0.44f;   // Native O2-A continuum reflectance cloud screen in pure-L1B mode
     float cloud_depth_max = 0.62f;  // Native O2-A core/continuum ratio screen for high clouds
@@ -203,7 +290,11 @@ inline OrbitIndex index_s5p_orbit(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
     const met_prof::MetGrid& met_grid,
     float wl_nom_min, float wl_nom_max, float qa_min, int max_pixels,
-    float cloud_refl_max = 0.44f, bool bilayer_mode = false)
+    float cloud_refl_max = 0.44f, bool bilayer_mode = false,
+    const met_prof::DemGrid* dem_grid = nullptr,
+    const UvRayleighLut* uv_lut = nullptr,
+    const float* uv5_refl = nullptr, int uv_nscan = 0, int uv_ngpx = 0,
+    float aai_min = -999.0f, float uv_ler_max = 0.34f)
 {
     OrbitIndex idx;
     idx.pure_l1b = l2_path.empty();
@@ -380,13 +471,20 @@ inline OrbitIndex index_s5p_orbit(
 
         idx.n_scan = ns; idx.n_gpx = ng;
         idx.pixels.reserve((size_t)ns * ng / 3);
+        const bool use_uv_aai = (uv_lut && uv_lut->loaded && uv5_refl && uv_nscan == ns && uv_ngpx == ng);
+        idx.has_uv_screen = use_uv_aai;
+        if (use_uv_aai) {
+            // UV LER_388 separates bright Sahara desert sand (dark in UV!) from white clouds -> relax NIR cap!
+            idx.cloud_refl_max = std::max(cloud_refl_max, 0.56f);
+        }
+        size_t n_uv_cloud = 0, n_uv_clean = 0, n_uv_kept = 0;
         for (int sc = 0; sc < ns; ++sc) {
             for (int gx = 0; gx < ng; ++gx) {
                 size_t k = (size_t)sc * ng + gx;
                 float sz = sza[k], vz = vza[k];
                 if (!(sz >= 0.0f && sz < 75.0f) || !(vz >= 0.0f && vz < 68.0f)) continue;
                 if (!(lat[k] >= -90.0f && lat[k] <= 90.0f) || !(lon[k] >= -180.0f && lon[k] <= 180.0f)) continue;
-                if (has_cloud_file && !(cld_frac[k] >= 0.0f && cld_frac[k] < 0.15f)) continue;
+                if (has_cloud_file && !bilayer_mode && !(cld_frac[k] >= 0.0f && cld_frac[k] < 0.15f)) continue;
                 float raa = fmodf(fabsf(saa[k] - vaa[k]), 360.0f);
                 if (raa > 180.0f) raa = 360.0f - raa;
                 OrbitPixelMeta pm{};
@@ -398,21 +496,47 @@ inline OrbitIndex index_s5p_orbit(
                 pm.vza      = vz;
                 pm.raa      = raa;
                 float met_sp = 1013.25f, met_el = 0.0f;
-                met_prof::sample_pixel_met(met_grid, pm.lat, pm.lon, idx.doy, pm.T_met, &met_sp, &met_el);
+                met_prof::sample_pixel_met(met_grid, pm.lat, pm.lon, idx.doy, pm.T_met, &met_sp, &met_el, dem_grid);
                 if (has_cld_sp && cld_sp[k] > 40000.0f && cld_sp[k] < 110000.0f) {
                     pm.surf_p_hpa = (cld_sp[k] > 2000.0f) ? (cld_sp[k] * 0.01f) : cld_sp[k];
                 } else {
-                    pm.surf_p_hpa = fminf(1050.0f, fmaxf(500.0f, met_sp));
+                    pm.surf_p_hpa = fminf(1050.0f, fmaxf(450.0f, met_sp));
                 }
                 if (has_cld_z && fabsf(cld_zsurf[k]) < 15000.0f) pm.z_surf_km = cld_zsurf[k] * 1e-3f;
-                else if (met_grid.loaded) pm.z_surf_km = met_el;
+                else if ((dem_grid && dem_grid->loaded) || met_grid.loaded) pm.z_surf_km = met_el;
                 else pm.z_surf_km = -999.0f;
+
+                float aod_init = 0.50f;
+                if (use_uv_aai) {
+                    const float* uv = uv5_refl + k * 5;
+                    float r354 = uv[0], r388 = uv[4];
+                    if (!(r354 > 0.01f && r354 < 1.5f && r388 > 0.01f && r388 < 1.5f)) continue;
+                    float ler388 = 0.0f;
+                    float aai = uv_lut->compute_aai(r354, r388, sz, vz, raa, pm.surf_p_hpa, ler388);
+                    if (bilayer_mode) {
+                        // Pure-L1B Aerosol-Above-Cloud: require bright UV cloud deck AND real absorbing aerosol above it!
+                        if (ler388 < 0.30f) { ++n_uv_cloud; continue; }
+                        float aac_thr = (aai_min > -100.0f) ? aai_min : 1.2f;
+                        if (aai < aac_thr) { ++n_uv_clean; continue; }
+                        aod_init = fminf(2.5f, fmaxf(0.35f, 0.25f + 0.30f * aai));
+                    } else {
+                        // Pure-L1B Clear-Sky: UV LER screens thick clouds while preserving bright Sahara desert sand!
+                        if (ler388 > uv_ler_max) { ++n_uv_cloud; continue; }
+                        if (aai_min > -100.0f && aai < aai_min) { ++n_uv_clean; continue; }
+                        aod_init = fminf(2.8f, fmaxf(0.20f, 0.25f + 0.35f * fmaxf(0.0f, aai)));
+                    }
+                    ++n_uv_kept;
+                }
                 pm.alb        = 0.12f; // Updated dynamically from Band-6 continuum R_758 in producer!
-                pm.aod        = 0.50f; // Neutral prior in pure-L1B mode
-                pm.op_alh_km  = NAN;   // No KNMI L2 reference
+                pm.aod        = aod_init;
+                pm.op_alh_km  = NAN;   // ZERO KNMI L2 reference!
                 pm.glint_risk = (compute_glint_angle_deg(sz, vz, raa) < 18.0f) ? 1 : 0;
                 idx.pixels.push_back(pm);
             }
+        }
+        if (use_uv_aai) {
+            printf("[PURE-L1B-UV-SCREEN] Native 354/388nm Chandrasekhar AAI gate (aai_min=%.2f, uv_ler_max=%.2f): kept %zu | rejected %zu %s + %zu clean-air px (ZERO L2!)\n",
+                   aai_min, uv_ler_max, n_uv_kept, n_uv_cloud, bilayer_mode ? "clear-sky" : "UV-cloudy", n_uv_clean);
         }
     }
 

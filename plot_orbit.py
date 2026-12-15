@@ -306,17 +306,30 @@ def render_geo_orbit_png(out: dict, png_path: str, source_note: str = ""):
 
     land_rings, border_lines = _load_world_basemap()
 
-    # Focus view on the Americas orbit track (-135..-35°E, -58..+75°N)
-    lon_min, lon_max = -135.0, -35.0
-    lat_min, lat_max = -58.0, 75.0
+    # Auto-detect geographic window cleanly around the actual orbit swath (works globally!)
+    lon_med = float(np.median(lon))
+    is_americas = (-135.0 <= lon_med <= -40.0)
+    if is_americas:
+        lon_min, lon_max = -135.0, -35.0
+        lat_min, lat_max = -58.0, 75.0
+    else:
+        # Tightly frame actual swath (e.g. Europe / Sahara / Southern Africa for Orbit 40181)
+        lon_min = max(-180.0, float(np.percentile(lon, 2)) - 14.0)
+        lon_max = min(180.0,  float(np.percentile(lon, 98)) + 14.0)
+        lat_min = max(-75.0,  float(np.percentile(lat, 1)) - 6.0)
+        lat_max = min(82.0,   float(np.percentile(lat, 99)) + 6.0)
+        # Ensure clean aspect ratio (~0.75..1.05 width/height)
+        w_span = lon_max - lon_min
+        h_span = lat_max - lat_min
+        if w_span < 0.72 * h_span:
+            pad = 0.5 * (0.72 * h_span - w_span)
+            lon_min = max(-180.0, lon_min - pad)
+            lon_max = min(180.0,  lon_max + pad)
     am = (lon >= lon_min) & (lon <= lon_max) & (lat >= lat_min) & (lat <= lat_max)
     if np.sum(am) < 0.5 * P:
         am = np.ones(P, dtype=bool)
-        lon_min, lon_max = float(np.percentile(lon, 1)) - 5, float(np.percentile(lon, 99)) + 5
-        lat_min, lat_max = float(np.percentile(lat, 1)) - 5, float(np.percentile(lat, 99)) + 5
     ms = 1.1 if np.sum(am) > 30000 else (2.5 if np.sum(am) > 5000 else 10.0)
 
-    # Tall top row so 100° lon x 133° lat fits at exact 1:1 Plate Carree geographic aspect with zero squish!
     fig = plt.figure(figsize=(18, 12.6), dpi=160, facecolor="#0b0f17")
     gs = gridspec.GridSpec(2, 3, width_ratios=[1.0, 1.0, 1.0], height_ratios=[1.55, 0.92],
                            wspace=0.28, hspace=0.26, left=0.05, right=0.97, top=0.895, bottom=0.06)
@@ -333,13 +346,30 @@ def render_geo_orbit_png(out: dict, png_path: str, source_note: str = ""):
     )
     fig.text(
         0.5, 0.936,
-        source_note or f"Orbit 39588 (2025-06-03) · 77% Land / 23% Offshore Clear-Sky Aerosol (QA≥0.5) · Med |ΔALH|={med_err:.3f} km · Bias={bias:+.3f} km · r={corr:.4f}",
+        source_note or f"Clear-Sky Aerosol Retrieval (QA≥0.5) · d_AU²={out['dau2']:.4f} · Med |ΔALH|={med_err:.3f} km · Bias={bias:+.3f} km · r={corr:.4f}",
         ha="center", fontsize=10.5, color="#8b9bb4",
     )
 
-    # Zoom box over North America / June 2025 Canadian Wildfire Smoke
-    z_lon = (-116.0, -58.0)
-    z_lat = (24.0, 62.0)
+    # Auto-select regional zoom box & landmarks based on actual orbit geography!
+    if is_americas:
+        z_lon, z_lat = (-116.0, -58.0), (24.0, 62.0)
+        z_title = "Zoom: North America Wildfire Smoke (DISAMAR-GPU ALH)"
+        landmarks = [("Canadian\nWildfire Smoke", -129, 55), ("Eastern US", -53, 37), ("Andes", -101, -18), ("Patagonia", -95, -45)]
+    elif -35.0 <= lon_med <= 45.0:
+        z_lon, z_lat = (-22.0, 18.0), (12.0, 38.0)
+        zm_tmp = (lon >= z_lon[0]) & (lon <= z_lon[1]) & (lat >= z_lat[0]) & (lat <= z_lat[1])
+        core_m = zm_tmp & (out["gpu_aod"] >= 0.8)
+        r_core = float(np.corrcoef(op[core_m], gp[core_m])[0, 1]) if np.sum(core_m) > 20 else corr
+        z_title = f"Zoom: Sahara Dust Plume (r={r_core:.2f}, AOD≥0.8)"
+        landmarks = [("Europe", -28, 52), ("Sahara Dust\nPlume (4–5 km)", -38, 25), ("Angola / Namibia\nBiomass Smoke", -24, -14)]
+    else:
+        # Generic auto-zoom around highest-AOD cluster
+        hi = out["gpu_aod"] >= np.percentile(out["gpu_aod"], 90)
+        clon = float(np.median(lon[hi])) if np.any(hi) else lon_med
+        clat = float(np.median(lat[hi])) if np.any(hi) else float(np.median(lat))
+        z_lon, z_lat = (clon - 22.0, clon + 22.0), (clat - 15.0, clat + 15.0)
+        z_title = "Zoom: Peak Aerosol Plume (DISAMAR-GPU ALH)"
+        landmarks = []
 
     def _style_geo_ax(ax, x0, x1, y0, y1, aspect=1.0):
         _draw_basemap(ax, land_rings, border_lines)
@@ -354,19 +384,18 @@ def render_geo_orbit_png(out: dict, png_path: str, source_note: str = ""):
     _style_geo_ax(ax1, lon_min, lon_max, lat_min, lat_max, aspect=1.0)
     s1 = ax1.scatter(lon[am], lat[am], c=np.clip(op[am], 0, 6), cmap="turbo", s=ms, vmin=0, vmax=6, linewidths=0, rasterized=True, zorder=3)
     ax1.set_title("Operational KNMI TROPOMI L2 ALH", fontsize=11.5, fontweight="bold")
-    # Subtle landmark labels (placed in open ocean off-swath so they never hide data)
-    for txt, tx, ty in [("Canadian\nWildfire Smoke", -129, 55), ("Eastern US", -53, 37), ("Andes", -101, -18), ("Patagonia", -95, -45)]:
-        ax1.text(tx, ty, txt, fontsize=8.2, color="#94a3b8", style="italic", zorder=5,
-                 bbox=dict(boxstyle="round,pad=0.2", fc="#070d17", ec="none", alpha=0.65))
+    for txt, tx, ty in landmarks:
+        if lon_min <= tx <= lon_max and lat_min <= ty <= lat_max:
+            ax1.text(tx, ty, txt, fontsize=8.2, color="#cbd5e1", style="italic", zorder=5,
+                     bbox=dict(boxstyle="round,pad=0.22", fc="#070d17", ec="#334155", lw=0.6, alpha=0.80))
     plt.colorbar(s1, ax=ax1, pad=0.02, fraction=0.044).set_label("ALH AMSL (km)")
 
     ax2 = fig.add_subplot(gs[0, 1])
     _style_geo_ax(ax2, lon_min, lon_max, lat_min, lat_max, aspect=1.0)
     s2 = ax2.scatter(lon[am], lat[am], c=np.clip(gp[am], 0, 6), cmap="turbo", s=ms, vmin=0, vmax=6, linewidths=0, rasterized=True, zorder=3)
-    # Highlight the North America zoom box shown in bottom-left
     ax2.add_patch(Rectangle((z_lon[0], z_lat[0]), z_lon[1] - z_lon[0], z_lat[1] - z_lat[0],
-                            fill=False, edgecolor="#e2e8f0", lw=1.1, ls="--", zorder=5))
-    ax2.text(z_lon[0] + 1.5, z_lat[1] + 1.8, "Zoom (below)", fontsize=8, color="#e2e8f0", fontweight="bold", zorder=5)
+                            fill=False, edgecolor="#e2e8f0", lw=1.2, ls="--", zorder=5))
+    ax2.text(z_lon[0] + 1.0, z_lat[1] + 1.5, "Zoom (below)", fontsize=8.2, color="#e2e8f0", fontweight="bold", zorder=5)
     ax2.set_title(f"DISAMAR-GPU Retrieved ALH (AMSL)\nMed |ΔALH|={med_err:.2f} km · Bias={bias:+.2f} · r={corr:.3f}", fontsize=11.5, fontweight="bold")
     plt.colorbar(s2, ax=ax2, pad=0.02, fraction=0.044).set_label("ALH AMSL (km)")
 
@@ -376,12 +405,13 @@ def render_geo_orbit_png(out: dict, png_path: str, source_note: str = ""):
     ax3.set_title("DISAMAR-GPU Retrieved 760 nm AOD", fontsize=11.5, fontweight="bold")
     plt.colorbar(s3, ax=ax3, pad=0.02, fraction=0.044).set_label("AOD")
 
-    # Bottom-left: High-Res Zoom into June 3, 2025 North American / Canadian Wildfire Smoke Plumes (true cos(43°) aspect!)
+    # Bottom-left: High-Res Zoom into Peak Regional Plume (true cos(mid_lat) aspect!)
     ax4 = fig.add_subplot(gs[1, 0])
     zm = (lon >= z_lon[0]) & (lon <= z_lon[1]) & (lat >= z_lat[0]) & (lat <= z_lat[1])
-    _style_geo_ax(ax4, z_lon[0], z_lon[1], z_lat[0], z_lat[1], aspect=1.0 / np.cos(np.deg2rad(43.0)))
-    s4 = ax4.scatter(lon[zm], lat[zm], c=np.clip(gp[zm], 0, 6), cmap="turbo", s=2.6, vmin=0, vmax=6, linewidths=0, rasterized=True, zorder=3)
-    ax4.set_title("Zoom: North America Wildfire Smoke (DISAMAR-GPU ALH)", fontsize=10.8, fontweight="bold")
+    mid_lat = 0.5 * (z_lat[0] + z_lat[1])
+    _style_geo_ax(ax4, z_lon[0], z_lon[1], z_lat[0], z_lat[1], aspect=1.0 / np.cos(np.deg2rad(mid_lat)))
+    s4 = ax4.scatter(lon[zm], lat[zm], c=np.clip(gp[zm], 0, 6), cmap="turbo", s=2.2, vmin=0, vmax=6, linewidths=0, rasterized=True, zorder=3)
+    ax4.set_title(z_title, fontsize=10.6, fontweight="bold")
     plt.colorbar(s4, ax=ax4, pad=0.02, fraction=0.044).set_label("ALH AMSL (km)")
 
     # Bottom-mid: Residual Histogram

@@ -122,11 +122,55 @@ inline void eval_afgl_T(float lat, int doy, float T_out[N_MET_P]) {
     }
 }
 
-// Sample per-pixel T[N_MET_P] (and optional sp_out/elev_out if needed for pure-L1B mode)
+struct DemGrid {
+    bool loaded = false;
+    int n_lat = 0, n_lon = 0;
+    float lat0 = -89.75f, dlat = 0.25f, lon0 = -179.75f, dlon = 0.25f;
+    std::vector<float> elev_km; // [n_lat * n_lon] (>= 0.0 km above sea level)
+};
+
+static constexpr uint32_t GDEM_MAGIC = 0x4D454447u; // "GDEM"
+
+inline bool load_dem(const std::string& path, DemGrid& d) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint32_t hu[4]; float hf[4];
+    if (fread(hu, sizeof(uint32_t), 4, f) != 4 || fread(hf, sizeof(float), 4, f) != 4) { fclose(f); return false; }
+    if (hu[0] != GDEM_MAGIC || hu[1] != 1) { fclose(f); return false; }
+    d.n_lat = (int)hu[2]; d.n_lon = (int)hu[3];
+    d.lat0 = hf[0]; d.dlat = hf[1]; d.lon0 = hf[2]; d.dlon = hf[3];
+    size_t n2 = (size_t)d.n_lat * d.n_lon;
+    d.elev_km.resize(n2);
+    bool ok = (fread(d.elev_km.data(), sizeof(float), n2, f) == n2);
+    fclose(f);
+    d.loaded = ok;
+    if (ok) {
+        printf("[DEM] Loaded global terrain elevation %s: %dx%d (%.2f deg, lat [%.1f..%.1f], lon [%.1f..%.1f])\n",
+               path.c_str(), d.n_lat, d.n_lon, d.dlat, d.lat0, d.lat0 + (d.n_lat - 1) * d.dlat,
+               d.lon0, d.lon0 + (d.n_lon - 1) * d.dlon);
+    }
+    return ok;
+}
+
+inline float sample_dem_km(const DemGrid& d, float lat, float lon) {
+    if (!d.loaded) return 0.0f;
+    float fi = (lat - d.lat0) / d.dlat;
+    float fj = (lon - d.lon0) / d.dlon;
+    fi = std::max(0.0f, std::min((float)(d.n_lat - 1) - 1e-5f, fi));
+    fj = std::max(0.0f, std::min((float)(d.n_lon - 1) - 1e-5f, fj));
+    int i0 = (int)fi, j0 = (int)fj;
+    int i1 = std::min(d.n_lat - 1, i0 + 1), j1 = std::min(d.n_lon - 1, j0 + 1);
+    float wi = fi - i0, wj = fj - j0;
+    return (1.0f - wi) * ((1.0f - wj) * d.elev_km[(size_t)i0 * d.n_lon + j0] + wj * d.elev_km[(size_t)i0 * d.n_lon + j1])
+         + wi          * ((1.0f - wj) * d.elev_km[(size_t)i1 * d.n_lon + j0] + wj * d.elev_km[(size_t)i1 * d.n_lon + j1]);
+}
+
+// Sample per-pixel T[N_MET_P] (and optional sp_out/elev_out; uses high-res DEM hypsometric correction if loaded!)
 inline void sample_pixel_met(
     const MetGrid& g, float lat, float lon, int doy,
-    float T_out[N_MET_P], float* sp_opt = nullptr, float* elev_opt = nullptr)
+    float T_out[N_MET_P], float* sp_opt = nullptr, float* elev_opt = nullptr, const DemGrid* dem = nullptr)
 {
+    float sp_base = 1013.25f, el_base = 0.0f;
     if (g.loaded) {
         float fi = (lat - g.lat0) / g.dlat;
         float fj = (lon - g.lon0) / g.dlon;
@@ -145,14 +189,26 @@ inline void sample_pixel_met(
                 T_out[k] = w00 * g.T[id00 * N_MET_P + k] + w01 * g.T[id01 * N_MET_P + k] +
                            w10 * g.T[id10 * N_MET_P + k] + w11 * g.T[id11 * N_MET_P + k];
             }
-            if (sp_opt)   *sp_opt   = w00 * g.sp[id00]   + w01 * g.sp[id01]   + w10 * g.sp[id10]   + w11 * g.sp[id11];
-            if (elev_opt) *elev_opt = w00 * g.elev[id00] + w01 * g.elev[id01] + w10 * g.elev[id10] + w11 * g.elev[id11];
-            return;
+            sp_base = w00 * g.sp[id00]   + w01 * g.sp[id01]   + w10 * g.sp[id10]   + w11 * g.sp[id11];
+            el_base = w00 * g.elev[id00] + w01 * g.elev[id01] + w10 * g.elev[id10] + w11 * g.elev[id11];
+        } else {
+            eval_afgl_T(lat, doy, T_out);
         }
+    } else {
+        eval_afgl_T(lat, doy, T_out);
     }
-    eval_afgl_T(lat, doy, T_out);
-    if (sp_opt)   *sp_opt   = 1013.25f;
-    if (elev_opt) *elev_opt = 0.0f;
+    if (dem && dem->loaded) {
+        float z_dem = sample_dem_km(*dem, lat, lon);
+        // Hypsometric adjustment from coarse synoptic grid elevation -> exact 0.25-deg terrain elevation!
+        float T_surf = fmaxf(220.0f, fminf(325.0f, T_out[0]));
+        float dz = z_dem - el_base;
+        float sp_adj = sp_base * expf(-34.163195f * dz / T_surf);
+        if (sp_opt)   *sp_opt   = fmaxf(450.0f, fminf(1055.0f, sp_adj));
+        if (elev_opt) *elev_opt = z_dem;
+    } else {
+        if (sp_opt)   *sp_opt   = sp_base;
+        if (elev_opt) *elev_opt = el_base;
+    }
 }
 
 } // namespace met_prof

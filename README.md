@@ -220,16 +220,37 @@ python3 plot_4experiments.py assets/limitations_4experiments.png
 
 ![Four Follow-Up Physics and Generalization Experiments](assets/limitations_4experiments.png)
 
-### 8. Standalone Pure-L1B Mode and 3-Stokes Polarized RT
+### 8. Standalone Pure-L1B Mode (100% Zero-L2) & Unseen Sahara Dust Orbit 40181
+
+Omit `--l2` completely to run end-to-end from raw Level-1B photons alone, combining a `0.25°` NOAA ETOPO1 global terrain DEM (`--dem cache/global_dem_025deg.bin`, hypsometric `P_surf`), a native 12-stream Chandrasekhar Rayleigh UV-AAI & UV-LER pre-screener (`--uv-bin` + `--aai-min`, `r = 0.9730` vs KNMI `L2__AER_AI`), and Volten/Dubovik non-spherical mineral dust spheroids (`--phase spheroid_dust`):
 
 ```bash
-# Omit --l2 to screen clouds and sunglint directly from Band-6 L1B radiances
+# Fast Zero-L2 (O2-A + 0.25-deg DEM + Native UV-AAI >= 0.2): 193,767 px in 103.1 s GPU (1,880 px/s)
 ./bin/disamar-swath-gpu \
-  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_*.nc \
-  --met data/orbit_met.metbin \
-  --nc-out out/pure_l1b_vec3.nc \
-  --mode warp6 --stokes 3 --tile 64 --write-spectra 0
+  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_40181.nc \
+  --uv-bin cache/orbit40181_uv5.bin --met data/orbit40181_met_full.metbin \
+  --dem cache/global_dem_025deg.bin --aai-min 0.2 --uv-ler-max 0.34 \
+  --nc-out out/orbit40181_zero_l2_fast.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
+
+# High-Detail Zero-L2 (Joint O2-A + O2-B + Non-Spherical Spheroid Dust): 193,767 px in 195.7 s GPU (990 px/s)
+# Blind Sahara Dust Core (AOD >= 1.0, N=14,242): r = 0.8348, med |ΔALH| = 0.71 km, bias = -0.025 km!
+# Unlocks +99,744 NEW clear-sky pixels (+69,239 bright Sahara, +84%) where KNMI L2 outputs NaN!
+./bin/disamar-swath-gpu \
+  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_40181.nc --l1b-b5 /path/to/S5P_OFFL_L1B_RA_BD5_40181.nc \
+  --uv-bin cache/orbit40181_uv5.bin --met data/orbit40181_met_full.metbin \
+  --dem cache/global_dem_025deg.bin --phase spheroid_dust --aai-min 0.2 --uv-ler-max 0.34 \
+  --nc-out out/orbit40181_zero_l2_detail.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
+
+# Zero-L2 Bi-Layer Aerosol-Above-Cloud (Native UV-AAI >= 1.2 over clouds): 8,004 px in 25.1 s GPU
+# Unlocks +4,635 Angola/SE-Atlantic smoke-above-cloud pixels (1.94 km) where KNMI outputs 0 pixels!
+./bin/disamar-swath-gpu \
+  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_40181.nc --l1b-b5 /path/to/S5P_OFFL_L1B_RA_BD5_40181.nc \
+  --uv-bin cache/orbit40181_uv5.bin --met data/orbit40181_met_full.metbin \
+  --dem cache/global_dem_025deg.bin --bilayer 1 --aai-min 1.2 \
+  --nc-out out/orbit40181_zero_l2_aac.nc --mode warp6 --stokes 1 --tile 128 --write-spectra 0
 ```
+
+![100% Zero-L2 Standalone Pipeline vs KNMI L2 on Unseen Orbit 40181](assets/orbit40181_zero_l2_comparison.png)
 
 ---
 
@@ -250,13 +271,15 @@ python3 plot_4experiments.py assets/limitations_4experiments.png
 | `--l2` | *(none)* | Omit for pure-L1B standalone mode (native O2-A continuum + band-depth cloud and sunglint screening) |
 | `--cloud` | *(none)* | Optional S5P `L2__CLOUD` NetCDF for external cloud fraction screening in pure-L1B mode |
 | `--met` | *(AFGL)* | Optional synoptic `.metbin` from `fetch_met.py`; defaults to built-in AFGL seasonal `(lat, doy)` climatology (`--use-met 0` for static US76) |
+| `--dem` | `cache/global_dem_025deg.bin` | Optional `0.25°` global terrain elevation DEM (NOAA ETOPO1) for hypsometric `P_surf` adjustment in pure-L1B mode |
+| `--aai-min` / `--uv-ler-max` | `-999` / `0.34` | Native 12-stream Chandrasekhar Rayleigh UV-AAI & `LER_388` cloud/plume gate in pure-L1B mode (`--uv-bin`, zero L2 dependency!) |
 | `--nc-out` | *(none)* | Write CF-1.8 NetCDF4 L2 file with 1-σ OE precisions, AKs, DFS, 4×4 covariance, `qa_value`, and quality flags |
 | `--fit-ssa` / `--fit-dz` | `0` / `0` | Jointly retrieve per-pixel aerosol single-scattering albedo (`SSA`) and geometric thickness (`Δz`) |
 | `--bilayer` | `0` | `1` = bi-layer aerosol-above-cloud retrieval on cloudy pixels (`z_aer, AOD, z_cld, COD`); requires UV `AAI` gating for AAC interpretation |
 | `--l1b-b5` | *(none)* | Path to same-orbit `S5P_OFFL_L1B_RA_BD5_*.nc` for coupled O2-A (760 nm) + O2-B (687 nm) retrieval |
-| `--uv-bin` / `--fit-uv-ssa` / `--fit-cf` | *(none)* / `0` / `0` | Pre-extracted 5-channel Band-3 UV binary (`extract_uv_band3.py`) for direct UV-in-OE (`--fit-uv-ssa 1` for free `SSA_388`, `--fit-cf 1` for IPA sub-pixel cloud fraction) |
+| `--uv-bin` / `--fit-uv-ssa` / `--fit-cf` | *(none)* / `0` / `0` | Pre-extracted 5-channel Band-3 UV binary (`extract_uv_band3.py`) for direct UV-in-OE (`--fit-uv-ssa 1` for free `SSA_388`, `--fit-cf 1` for IPA sub-pixel cloud fraction) and pure-L1B native UV-AAI screening |
 | `--fit-sif` | `0` | `1` = retrieve `SIF_687` + `A2_B` in dual-band O2-B; `2` = retrieve `SIF_687` + `SIF_760` + `A2_B` jointly |
-| `--phase` | `hg` | Aerosol scattering phase function: `hg` (Henyey–Greenstein `g = 0.70`), `mie_smoke` (fine-mode Mie `g = 0.625`), `mie_dust` (coarse-mode Mie `g = 0.718`) |
+| `--phase` | `hg` | Aerosol scattering phase function: `hg` (Henyey–Greenstein `g = 0.70`), `mie_smoke` (`g = 0.625`), `mie_dust` (`g = 0.718`), `spheroid_dust` (Volten/Dubovik non-spherical mineral dust `g = 0.652`) |
 | `--osse-sweep` / `--osse-out` | `0` / *(auto)* | Run 6-regime 3-layer GPU synthetic identifiability sweep (`N` atmospheres per regime × 6 regimes × 4 GPU OE configs) |
 | `--use-row-isrf` | `1` | `1` = 448-row ESA CKD ISRF on native optical-smile detector wavelengths (`cache/band6_isrf_448.bin`, `cache/band5_isrf_448.bin`) |
 | `--tile` | `256` | Pixels per GPU tile (`64` for `--stokes 3`, `128` for `--bilayer 1`) |
