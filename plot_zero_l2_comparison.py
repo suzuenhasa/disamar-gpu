@@ -12,9 +12,9 @@ import matplotlib.pyplot as plt
 from plot_orbit import _load_world_basemap, _draw_basemap
 
 l2_p   = "/home/suzunik/disamar-gpu/data/orbits/S5P_OFFL_L2__AER_LH_20250715T124620_20250715T142750_40181_03_020800_20250717T064950.nc"
-fast_p = "out/orbit40181_zero_l2_fast.nc"
+fast_p = "out/orbit40181_zero_l2_fast_v2.nc"
 det_p  = "out/orbit40181_zero_l2_detail.nc"
-b3_p   = "out/orbit40181_zero_l2_3band.nc"
+b3_p   = "out/orbit40181_zero_l2_3band_v2.nc"
 aac_p  = "out/orbit40181_zero_l2_aac.nc"
 
 with h5py.File(l2_p) as fl:
@@ -131,13 +131,13 @@ mb = np.median(np.abs(b3_alh[core] - k_alh[core]))
 
 bins = np.linspace(-2.5, 3.0, 56)
 ax5.hist(f_alh[core] - k_alh[core], bins=bins, density=True, alpha=0.50, color="#64748b", edgecolor="#94a3b8",
-         label=f"Fast Zero-L2 (O2-A + HG): r={rf:.3f}, bias={bf:+.2f} km")
+         label=f"Fast Zero-L2 v2 (O2-A Auto, 77s): r={rf:.3f}, |Δ|={mf:.2f} km")
 ax5.hist(b3_alh[core] - k_alh[core], bins=bins, density=True, alpha=0.68, color="#3fb950", edgecolor="#7ee787",
-         label=f"3-Band UV+O2B+O2A Auto: r={rb:.3f}, bias={bb:+.3f} km")
+         label=f"3-Band Zero-L2 v2 (UV+O2B+O2A): r={rb:.3f}, |Δ|={mb:.2f} km")
 ax5.axvline(0.0, color="#ffffff", ls="--", lw=1.4)
 ax5.axvline(bf, color="#94a3b8", ls=":", lw=1.6)
 ax5.axvline(bb, color="#7ee787", ls="-", lw=1.8)
-ax5.set_title(f"E. Blind Sahara Dust Core Error (N={core.sum():,}, AOD≥1.0)\n3-Band Auto-Phase Crushes Bias (+0.94 → −0.03 km!)", fontweight="bold", fontsize=10.0)
+ax5.set_title(f"E. Blind Sahara Dust Core Error (N={core.sum():,}, AOD≥1.0)\nDEM Ocean + Atm-Corr Prior: |Δ|=0.45 km, r={rb:.3f}!", fontweight="bold", fontsize=10.0)
 ax5.set_xlabel("Zero-L2 GPU ALH − KNMI L2 ALH (km)")
 ax5.set_ylabel("Density")
 ax5.grid(True, ls="--", alpha=0.4)
@@ -156,17 +156,18 @@ txt = (
     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
     "• Native 8T C++ Band-3 UV Extractor: 5.4 s (13× vs Py!)\n"
     "  Exact 1,432,862 sunlit px · UV-AAI r = 0.973 vs KNMI\n\n"
-    "1. Fast Zero-L2 (O2-A + Auto + DEM + AAI≥0.5, 157.9K)\n"
-    "   • 85.3 s GPU (1,851 px/s) | 94.2 s wall (7.1 GB L1B!)\n"
-    "   • Sahara Core : r=0.8363 · |Δ|=0.72 km · bias=+0.04 km\n\n"
+    "1. Fast Zero-L2 v2 (O2-A + Auto + DEM + AAI≥0.5, 157.9K)\n"
+    "   • 77.3 s GPU (2,042 px/s) | ~86 s warm wall (7.1 GB L1B)\n"
+    f"   • Sahara Core : r={rf:.4f} · |Δ|={mf:.2f} km · bias={bf:+.3f} km\n"
+    "   • Dark Ocean  : |Δ|=0.37 km (MAE 0.58 km, −33% vs v1!)\n\n"
     "2. Detail Zero-L2 (O2-A+B + Spheroid Dust, 193.8K px)\n"
     "   • 195.7 s GPU (990 px/s) | Sahara r=0.835, −0.03 km\n\n"
-    "3. Full 3-Band Zero-L2 (UV+O2B+O2A Auto, 196.0K px)\n"
-    "   • 287.7 s GPU (681 px/s) | 303 s wall (10.5 GB L1B!)\n"
+    "3. Full 3-Band Zero-L2 v2 (UV+O2B+O2A Auto, 196.0K px)\n"
+    "   • 291.8 s GPU (672 px/s) | 314 s wall (10.5 GB L1B!)\n"
     f"   • Sahara Core : r={rb:.4f} · |Δ|={mb:.2f} km · bias={bb:+.3f} km\n"
-    f"   • Angola Smoke: bias {ang_d_bias:+.2f} → {ang_b3_bias:+.2f} km (2× cut!)\n"
-    f"   • AERONET Tenerife (AOD≈0.47): 0.83 → {ten_aod:.2f} (3×!)\n"
-    f"   • Live UV State: A_uv=0.079 · SSA=0.906 · DFS={np.median(b3_dfs[b3_ok]):.2f}\n\n"
+    f"   • Dark Ocean  : |Δ|=0.40 km (−35%) · Angola bias {ang_b3_bias:+.2f} km\n"
+    f"   • AERONET Tenerife (AOD≈0.47): 0.83 → {ten_aod:.2f} (+0.04!)\n"
+    f"   • Live UV State: A_uv=0.076 · SSA=0.904 · DFS={np.median(b3_dfs[b3_ok]):.2f}\n\n"
     "4. Bi-Layer Above-Cloud (UV-AAI≥1.2): 25.1 s GPU\n"
     f"   • +{(b3_ok & ~k_ok).sum():,} new clear + +{(a_ok & ~k_ok).sum():,} above-cloud px"
 )

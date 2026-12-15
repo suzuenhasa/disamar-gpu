@@ -2022,8 +2022,10 @@ __global__ void k_oe_propose_compact(
         float n_eff = fmaxf(1.0f, sm[0][45]);
         int id=1;
         for(int i=0;i<NX;++i){ g[i]=sm[0][37+i]; for(int j=i;j<NX;++j){ H[i][j]=sm[0][id]; H[j][i]=sm[0][id]; ++id; } }
+        bool is_ocn = (!bilayer_mode && x_prior[p*NX+2] < 0.040f && inv_sa[2] < 2000.0f);
         for(int i=0;i<NX;++i){
-            double dx = x_cur[p*NX+i] - x_prior[p*NX+i], isa = inv_sa[i];
+            double dx = x_cur[p*NX+i] - x_prior[p*NX+i];
+            double isa = (is_ocn && i == 2) ? (1.0 / (0.018 * 0.018)) : (double)inv_sa[i];
             pc += isa*dx*dx; g[i] -= isa*dx;
             H[i][i] += isa + gam*fmax(isa, H[i][i]);
         }
@@ -2114,7 +2116,11 @@ __global__ void k_oe_accept_compact(
     if (tid==0) {
         double c2=sm[0], pt=0;
         float n_eff = fmaxf(1.0f, sm_n[0]);
-        for(int i=0;i<NX;++i){ double dx=x_trial[p*NX+i]-x_prior[p*NX+i]; pt+=inv_sa[i]*dx*dx; }
+        bool is_ocn = (!bilayer_mode && x_prior[p*NX+2] < 0.040f && inv_sa[2] < 2000.0f);
+        for(int i=0;i<NX;++i){
+            double isa = (is_ocn && i == 2) ? (1.0 / (0.018 * 0.018)) : (double)inv_sa[i];
+            double dx=x_trial[p*NX+i]-x_prior[p*NX+i]; pt+=isa*dx*dx;
+        }
         float ct=(float)(c2+pt); iter_cnt[p]+=1; accepted=(ct<cost_cur[p]);
         if (accepted) {
             float dz=fabsf(x_trial[p*NX+0]-x_cur[p*NX+0]), da=fabsf(x_trial[p*NX+1]-x_cur[p*NX+1]), d0=fabsf(x_trial[p*NX+2]-x_cur[p*NX+2]);
@@ -3084,7 +3090,7 @@ void run_orbit_hdf5_engine(
     al(&d_rw,P_TILE*k_stride*M_RBF); al(&d_FKhr,(size_t)P_TILE*fk_stride*N_hr);
     al(&d_FKnom,(size_t)P_TILE*fk_stride*N_nom); al(&d_FKtr,(size_t)P_TILE*fk_stride*N_nom); al(&d_Fonly,(size_t)P_TILE*N_nom);
 
-    float alb_sigma = (oidx.pure_l1b || bilayer_mode) ? 0.12f : 0.015f; // Relax albedo prior without DLER
+    float alb_sigma = bilayer_mode ? 0.12f : (oidx.pure_l1b ? 0.048f : 0.015f); // Land pure-L1B prior (ocean tightened to 0.018 in OE)
     float h_isa[NX] = {
         1.0f / (4.0f * 4.0f),
         bilayer_mb_mode ? (has_uv_obs ? (1.0f / (2.8f * 2.8f)) : (1.0f / (1.8f * 1.8f))) : (bilayer_mode ? (1.0f / (1.8f * 1.8f)) : (1.0f / (1.5f * 1.5f))),
@@ -3092,7 +3098,7 @@ void run_orbit_hdf5_engine(
         bilayer_mb_mode ? (has_uv_obs ? (fit_uv_ssa ? (1.0f / (0.06f * 0.06f)) : 1.0e12f) : (1.0f / (0.08f * 0.08f))) : (1.0f / (0.04f * 0.04f)),
         (dualband_mode || (bilayer_mb_mode && has_b5_req)) ? (fit_shift ? (1.0f / (0.012f * 0.012f)) : 1.0e12f) : (fit_ring ? (1.0f / (0.6f * 0.6f)) : 1.0e12f),
         fit_shift ? (1.0f / (0.012f * 0.012f)) : 1.0e12f,
-        dualband_mode ? (1.0f / (0.12f * 0.12f)) : (bilayer_mode ? (1.0f / (3.0f * 3.0f)) : ((fit_micro && fit_ssa) ? (1.0f / (0.06f * 0.06f)) : 1.0e12f)),
+        dualband_mode ? (1.0f / (0.055f * 0.055f)) : (bilayer_mode ? (1.0f / (3.0f * 3.0f)) : ((fit_micro && fit_ssa) ? (1.0f / (0.06f * 0.06f)) : 1.0e12f)),
         dualband_mode ? (1.0f / (0.04f * 0.04f)) : (bilayer_mode ? (1.0f / (1.5f * 1.5f)) : ((fit_micro && fit_dz)  ? (1.0f / (0.60f * 0.60f)) : 1.0e12f)),
     };
     float c_rrs_prior = fit_ring ? 0.5f : 0.0f;

@@ -72,13 +72,22 @@ __global__ void k_init_dualband_b5_state(
         if (sb[k] < 1e5f && yb[k] > 0.0f) { sum_c += yb[k]; ++nc; }
     }
     float R_cont = (nc > 0) ? (sum_c / (float)nc) : 0.08f;
-    float alb_b0 = fminf(0.65f, fmaxf(0.015f, 0.85f * R_cont));
+    float alb_b0;
+    if (x_prior[p*NX+2] < 0.040f && R_cont < 0.22f) {
+        // Ocean pixel (flagged by DEM-aware Band-6 prior): tight physical 687 nm ocean albedo
+        alb_b0 = 0.030f;
+    } else {
+        float aod_c = fminf(1.5f, fmaxf(0.05f, expf(x_prior[p*NX+1])));
+        float r_path = 0.014f + 0.032f * aod_c;
+        float t_aer  = expf(-0.18f * aod_c);
+        alb_b0 = fminf(0.60f, fmaxf(0.030f, (R_cont - r_path) / fmaxf(0.65f, t_aer)));
+    }
     x_prior[p*NX+4] = 0.0f;   x_init[p*NX+4] = 0.0f;
     x_prior[p*NX+6] = alb_b0; x_init[p*NX+6] = alb_b0;
     x_prior[p*NX+7] = 0.0f;   x_init[p*NX+7] = 0.0f;
 }
 
-// Initialize Clear-Sky UV extra states [A_uv_388, SSA_388, d_alpha] dynamically from live Band-5 albedo (ZERO DLER!)
+// Initialize Clear-Sky UV extra states [A_uv_388, SSA_388, d_alpha] dynamically from live Band-5/6 albedo (ZERO DLER!)
 __global__ void k_init_clear_uv_extra(
     int Pn, float uv_ssa_prior,
     const float* __restrict__ x_init,
@@ -86,11 +95,15 @@ __global__ void k_init_clear_uv_extra(
 {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= Pn) return;
+    int aer_sp = get_px_species(p);
+    bool is_ocean = (x_init[p*NX + 2] < 0.040f);
     float alb_b0 = x_init[p*NX + 6];
-    float a_uv0 = fminf(0.16f, fmaxf(0.03f, 0.045f + 0.13f * alb_b0));
-    extra_c[p*3 + 0] = a_uv0;         extra_p[p*3 + 0] = a_uv0;
-    extra_c[p*3 + 1] = uv_ssa_prior;  extra_p[p*3 + 1] = uv_ssa_prior;
-    extra_c[p*3 + 2] = 0.0f;          extra_p[p*3 + 2] = 0.0f;
+    float a_uv0 = is_ocean ? 0.045f : fminf(0.18f, fmaxf(0.035f, 0.038f + 0.16f * alb_b0));
+    // Species-aware UV SSA prior: mineral dust ~0.905 vs absorbing smoke ~0.880
+    float ssa0 = (c_aer_auto_phase != 0) ? ((aer_sp == 0) ? 0.905f : 0.880f) : uv_ssa_prior;
+    extra_c[p*3 + 0] = a_uv0;  extra_p[p*3 + 0] = a_uv0;
+    extra_c[p*3 + 1] = ssa0;   extra_p[p*3 + 1] = ssa0;
+    extra_c[p*3 + 2] = 0.0f;   extra_p[p*3 + 2] = 0.0f;
 }
 
 // ============================================================================
@@ -565,7 +578,7 @@ __global__ void k_oe_propose_dualband(
         const float *Kul = FK_uv + (size_t)(p*6+5)*N_UV;
         for (int k = tid; k < N_UV; k += blockDim.x) {
             if (suv[k] > 1e5f) continue;
-            float flr = 0.015f * fmaxf(yuv[k], 0.05f);
+            float flr = 0.030f * fmaxf(yuv[k], 0.05f);
             float w = 1.0f / fmaxf(1e-12f, suv[k] + flr * flr);
             float r = yuv[k] - Fuv[k];
             float kv[NS] = {Kuz[k], Kua[k], 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, KuA[k], Kus[k], Kul[k]};
@@ -591,9 +604,14 @@ __global__ void k_oe_propose_dualband(
         for (int i = 0; i < NS; ++i) { g[i] = sm[0][67 + i]; for (int j = i; j < NS; ++j) { H[i][j] = sm[0][id]; H[j][i] = sm[0][id]; ++id; } }
         double inv_sa_all[NS];
         for (int i = 0; i < NX; ++i) inv_sa_all[i] = inv_sa[i];
+        // Per-pixel ocean-tightened albedo prior when running pure-L1B (no DLER)
+        if (x_prior[p*NX + 2] < 0.040f && inv_sa_all[2] < 2000.0) {
+            inv_sa_all[2] = 1.0 / (0.018 * 0.018);
+            inv_sa_all[6] = 1.0 / (0.020 * 0.020);
+        }
         if (do_cuv) {
-            inv_sa_all[8]  = 1.0 / (0.06 * 0.06); // A_uv_388 live albedo prior
-            inv_sa_all[9]  = 1.0 / (0.06 * 0.06); // SSA_388 live UV absorption prior
+            inv_sa_all[8]  = (x_prior[p*NX + 2] < 0.040f) ? (1.0 / (0.025 * 0.025)) : (1.0 / (0.06 * 0.06));
+            inv_sa_all[9]  = 1.0 / (0.05 * 0.05); // SSA_388 live UV absorption prior
             inv_sa_all[10] = 1.0 / (0.35 * 0.35); // d_alpha live Angstrom offset prior
         } else {
             inv_sa_all[8]  = (fit_sif >= 1) ? (1.0 / (4.0 * 4.0))   : 1.0e12;
@@ -729,7 +747,7 @@ __global__ void k_oe_accept_dualband(
         const float *Fuv = FK_uv_tr + (size_t)(ai * uv_tr_stride) * N_UV;
         for (int k = tid; k < N_UV; k += blockDim.x) {
             if (suv[k] > 1e5f) continue;
-            float flr = 0.015f * fmaxf(yuv[k], 0.05f);
+            float flr = 0.030f * fmaxf(yuv[k], 0.05f);
             float r = yuv[k] - Fuv[k];
             loc += r * r / fmaxf(1e-12f, suv[k] + flr * flr); loc_n += 1.0f;
         }
@@ -741,12 +759,21 @@ __global__ void k_oe_accept_dualband(
     if (tid == 0) {
         double c2 = sm[0], pt = 0;
         float n_eff = fmaxf(1.0f, sm_n[0]);
-        for (int i = 0; i < NX; ++i) { double dx = x_trial[p*NX+i] - x_prior[p*NX+i]; pt += inv_sa[i] * dx * dx; }
+        bool is_ocn = (x_prior[p*NX + 2] < 0.040f);
+        for (int i = 0; i < NX; ++i) {
+            double isa = inv_sa[i];
+            if (is_ocn && inv_sa[2] < 2000.0f) {
+                if (i == 2) isa = 1.0 / (0.018 * 0.018);
+                if (i == 6) isa = 1.0 / (0.020 * 0.020);
+            }
+            double dx = x_trial[p*NX+i] - x_prior[p*NX+i]; pt += isa * dx * dx;
+        }
         if (do_cuv) {
             double d0 = sif_trial[p*3+0] - extra_prior[p*3+0];
             double d1 = sif_trial[p*3+1] - extra_prior[p*3+1];
             double d2 = sif_trial[p*3+2] - extra_prior[p*3+2];
-            pt += (1.0 / (0.06 * 0.06)) * d0 * d0 + (1.0 / (0.06 * 0.06)) * d1 * d1 + (1.0 / (0.35 * 0.35)) * d2 * d2;
+            double isa8 = is_ocn ? (1.0 / (0.025 * 0.025)) : (1.0 / (0.06 * 0.06));
+            pt += isa8 * d0 * d0 + (1.0 / (0.05 * 0.05)) * d1 * d1 + (1.0 / (0.35 * 0.35)) * d2 * d2;
         } else {
             if (fit_sif >= 1) pt += (1.0 / 16.0) * (double)sif_b * (double)sif_b + (1.0 / (0.04 * 0.04)) * (double)a2_b * (double)a2_b;
             if (fit_sif >= 2) pt += (1.0 / 16.0) * (double)sif_a * (double)sif_a;
@@ -841,7 +868,7 @@ __global__ void k_oe_posterior_dualband(
         const float *Kul = FK_uv + (size_t)(p*6+5)*N_UV;
         for (int k = tid; k < N_UV; k += blockDim.x) {
             if (suv[k] > 1e5f) continue;
-            float flr = 0.015f * fmaxf(yuv[k], 0.05f);
+            float flr = 0.030f * fmaxf(yuv[k], 0.05f);
             float w = 1.0f / fmaxf(1e-12f, suv[k] + flr * flr);
             float kv[NS] = {Kuz[k], Kua[k], 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, KuA[k], Kus[k], Kul[k]};
             int id = 0; for (int i = 0; i < NS; ++i) for (int j = i; j < NS; ++j) loc[id++] += w * kv[i] * kv[j];

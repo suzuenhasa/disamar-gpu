@@ -1412,8 +1412,21 @@ inline void producer_stream_l1b(
                 }
                 // Screen ultra-dark/unusable radiances
                 if (R_cont < 0.015f) continue;
-                // Physics-based first-guess surface albedo from Band-6 continuum reflectance
-                alb_use = fminf(0.45f, fmaxf(0.015f, 0.85f * R_cont));
+                // Physics-based first-guess 758 nm surface albedo (ocean DEM-aware + first-order atmospheric correction!)
+                bool is_ocean = (pm.z_surf_km >= -0.001f && pm.z_surf_km <= 0.002f && R_cont < 0.22f);
+                if (is_ocean) {
+                    // Open ocean 758 nm Lambertian albedo is ~0.025 (prevents fake bright ocean swallowing dust plumes!)
+                    alb_use = 0.026f;
+                } else {
+                    float muv = fmaxf(0.15f, cosf(pm.vza * 0.01745329252f));
+                    float air_m = 1.0f / mu0 + 1.0f / muv;
+                    float aod_c = fminf(1.5f, fmaxf(0.05f, pm.aod));
+                    float r_ray = 0.006f * air_m;
+                    float r_aer = 0.028f * aod_c * (0.5f * air_m);
+                    float t_aer = expf(-0.08f * aod_c * air_m);
+                    float a_est = (R_cont - r_ray - r_aer) / fmaxf(0.65f, t_aer);
+                    alb_use = fminf(0.58f, fmaxf(0.045f, a_est));
+                }
             }
 
             sl.scanline[filled]   = pm.scanline;

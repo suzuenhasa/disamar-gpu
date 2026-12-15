@@ -25,8 +25,9 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 | **Joint O2-A + O2-B + SIF** (`--fit-sif 2`) | `140,367` clear-sky px (`7.30 GB`) | `216.4 s` (`649 px/s`) | `219.6 s` | `med χ²/dof: 28.6 → 15.6`; ocean-referenced `ΔSIF_687` flips `+1.58 → +0.29 mW` (NH) and `+0.89 → +1.53 mW` (SH) between June 3 and Jan 20 |
 | **Mie vs. HG Phase Test** (`--phase mie_smoke\|mie_dust`) | `140,367` clear-sky px (`3.68 GB`) | `90.3 / 97.2 s` | `92.5 / 99.5 s` | `HG` (`χ² = 30.3, r = 0.865`) ≈ `Mie smoke` (`χ² = 31.9, r = 0.867`; NA smoke `r: 0.895 → 0.899`); spherical `Mie dust` glory degrades (`χ² = 47.7, r = 0.837`) |
 | **Unseen Winter Orbit 37687** (`2025-01-20`, `--qa-min 0.3`) | `32,680` clear-sky px (`d_AU = 0.984`) | `21.4 / 40.8 s` | `28.0 / 47.8 s` | `O2-A` vs KNMI `r = 0.890`; NH winter land (`25–55°N`) `O2-A → O2-A+O2-B`: `r = 0.393 → 0.739`, `χ²: 137 → 81` |
-| **Zero-L2 Fast Single-Command** (Orbit 40181, `O2-A + --phase auto + --l1b-b3`, `AAI ≥ 0.5`) | `157,912` px (`7.1 GB` BD6+BD3, zero Python, zero L2) | `85.3 s` (`1,851 px/s`) | `94.2 s` (`6.9 s` C++ UV) | Blind Sahara Core (`N=13,596`): **`r = 0.8363`**, `med \|Δ\| = 0.721 km`, `bias = +0.041 km`; `+77,314` new px over KNMI |
-| **Zero-L2 3-Band Clear-Sky OE** (Orbit 40181, `--clear-uv 1 --phase auto --l1b-b3`, `AAI ≥ 0.2`) | `196,010` px (`10.5 GB` BD6+BD5+BD3, zero Python, zero L2) | `287.7 s` (`681 px/s`) | `303.0 s` (`5.4 s` C++ UV) | Blind Sahara Core: **`r = 0.8332`**, **`bias = -0.025 km`**, **`DFS = 7.78`**; AERONET Tenerife AOD `0.83 → 0.59` (truth `0.47`); Angola smoke bias `-0.30 → -0.15 km`; live `SSA_388` (`0.873` Atlantic dust vs `0.922` Europe) & `A_uv = 0.079` (zero 5-yr DLER); `+100,765` new px |
+| **Zero-L2 Fast Single-Command** (Orbit 40181, `O2-A + --phase auto + --l1b-b3`, `AAI ≥ 0.5`) | `157,912` px (`7.1 GB` BD6+BD3, zero Python, zero L2) | `77.3 s` (`2,042 px/s`) | `~86 s` warm (`6.1 s` C++ UV) | Blind Sahara Core (`N=13,596`): **`r = 0.880`**, **`med \|Δ\| = 0.458 km`**, `bias = +0.069 km`; Dark Ocean **`med \|Δ\| = 0.371 km`** (`MAE 0.584 km`, `-33%`); `+77,314` new px |
+| **Zero-L2 3-Band Clear-Sky OE** (Orbit 40181, `--clear-uv 1 --phase auto --l1b-b3`, `AAI ≥ 0.2`) | `196,010` px (`10.5 GB` BD6+BD5+BD3, zero Python, zero L2) | `291.8 s` (`672 px/s`) | `314.3 s` (`6.1 s` C++ UV) | Blind Sahara Core: **`r = 0.888`**, **`med \|Δ\| = 0.451 km`** (matches L2-prior `0.454 km`!), **`bias = -0.025 km`**; Dark Ocean **`med \|Δ\| = 0.395 km` (`-35%`)**; AERONET Tenerife AOD `0.83 → 0.51` (truth `0.47`); Angola smoke `MAE 0.576 km` (`-0.14 km`); live `SSA_388 = 0.904`, `A_uv = 0.076`; `+100,765` new px |
+| **Zero-L2 Fast Cross-Orbit Check** (Orbit 39588, `O2-A + --phase auto + --l1b-b3`, `AAI ≥ 0.5`) | `137,230` px (`7.2 GB` BD6+BD3, zero Python, zero L2) | `66.8 s` (`2,056 px/s`) | `~75 s` warm (`132.6 s` cold) | Independent NA wildfire smoke orbit (`56.8% mie_smoke`): plumes `AOD ≥ 0.4` (`N=37,616`): **`r = 0.80–0.84`**, `med \|Δ\| = 0.79–0.83 km`, `AOD [0.8, 1.5)` `bias = +0.036 km`; `+89,931` new px |
 | **6-Regime GPU Synthetic Identifiability Sweep** (`--osse-sweep 4000`) | `24,000` 3-layer atm × 4 OE configs (`96,000` retrievals) | `313.1 s` (`307 retr/s`) | `313.1 s` | Maps detection TP, clean/cirrus FP, `(AOD, Δz)` identifiability phase space, and 3-layer cirrus bias across all 6 regimes and 4 configurations |
 | **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
@@ -228,29 +229,31 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
 - **Native 8-thread C++ `libhdf5` Band-3 UV Extractor (`--l1b-b3` + `--ir-uvn`):** extracts all `1,432,862` sunlit UV pixels (`354–388 nm`) in **`5.4 s`** (`13×` faster than Python `extract_uv_band3.py`, exact `7,164,310`-value parity),
 - **Native 12-stream Chandrasekhar Rayleigh UV-AAI & `LER_388` gate** (`r = 0.9730` vs KNMI `L2__AER_AI`) + **`0.25°` NOAA ETOPO1 DEM** (`--dem`),
 - **Per-Pixel Optical Auto Species Phase & Ångström (`--phase auto`):** separates coarse mineral dust (`spheroid_dust`, `α = 0.30`, `AAE = 2.2`) from fine biomass smoke (`mie_smoke`, `α = 1.50`, `AAE = 1.4`) per pixel from live L1B spectra (zero lat/lon hardcoding), and
+- **DEM-Aware Ocean Albedo + First-Order Atmospheric-Corrected Land Prior:** uses the `0.25°` ETOPO1 DEM (`z = 0`) to lock open-ocean 758/687 nm albedo to its physical Lambertian prior (`0.026 ± 0.018` / `0.030 ± 0.020`, preventing bright ocean albedo from swallowing dust plumes — cutting Dark Ocean error by `33–35%` to `med |Δ| = 0.37–0.40 km`) and applies first-order atmospheric correction over land/desert (`A_s` up to `0.58`), paired with species-aware UV `SSA_388` priors (`0.905` dust vs `0.880` smoke) and `3%` scalar UV polarization floor,
 - **Clear-Sky Joint 3-Band `UV (354–388 nm) + O2-B (687 nm) + O2-A (760 nm)` OE (`--clear-uv 1`):** solves live single-orbit `A_uv_388`, `SSA_388`, and `Δα` simultaneously with height & AOD (`11`-state OE, `DFS = 7.1–7.9`, zero 5-year `DLER` climatology!).
 
 ```bash
 # 1. Fast Single-Command Zero-L2 (O2-A + Auto Species + DEM + Native C++ Band-3 UV-AAI >= 0.5):
-#    157,912 px in 85.3 s GPU / 94.2 s wall (incl. 6.9 s C++ BD3 UV + 7.1 GB HDF5!)
-#    Blind Sahara Dust Core (N=13,596): r = 0.8363, med |ΔALH| = 0.721 km, bias = +0.041 km!
+#    157,912 px in 77.3 s GPU (~86 s warm wall, 7.1 GB HDF5, 2,042 px/s)
+#    Blind Sahara Dust Core (N=13,596): r = 0.880, med |ΔALH| = 0.458 km, bias = +0.069 km
+#    Dark Ocean (N=13,033): med |ΔALH| = 0.371 km (MAE 0.584 km, bias +0.017 km)
 ./bin/disamar-swath-gpu \
   --l1b /path/to/S5P_OFFL_L1B_RA_BD6_40181.nc \
   --l1b-b3 /path/to/S5P_OFFL_L1B_RA_BD3_40181.nc --ir-uvn /path/to/S5P_RPRO_L1B_IR_UVN_40183.nc \
   --met data/orbit40181_met_full.metbin --dem cache/global_dem_025deg.bin \
   --phase auto --aai-min 0.5 --uv-ler-max 0.34 \
-  --nc-out out/orbit40181_zero_l2_fast_auto.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
+  --nc-out out/orbit40181_zero_l2_fast_v2.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
 
 # 2. Full 3-Band Single-Command Zero-L2 (UV 354-388nm + O2-B + O2-A + Auto Species + Live SSA_388):
-#    196,010 px in 287.7 s GPU / 303.0 s wall (incl. 5.4 s C++ BD3 UV + 10.5 GB HDF5!)
-#    Sahara Core: r = 0.8332, bias = -0.025 km, DFS = 7.78 | AERONET Tenerife AOD: 0.83 -> 0.59 (truth ~0.47)
-#    Angola Smoke bias cut 2x (-0.30 -> -0.15 km) | Unlocks +100,765 NEW clear-sky pixels over KNMI!
+#    196,010 px in 291.8 s GPU / 314.3 s wall (incl. 6.1 s C++ BD3 UV + 10.5 GB HDF5!)
+#    Sahara Core: r = 0.888, med |Δ| = 0.451 km, bias = -0.025 km | AERONET Tenerife AOD: 0.83 -> 0.51 (truth ~0.47)
+#    Dark Ocean: med |Δ| = 0.395 km (-35%) | Angola Smoke: MAE 0.576 km | +100,765 NEW clear-sky px over KNMI!
 ./bin/disamar-swath-gpu \
   --l1b /path/to/S5P_OFFL_L1B_RA_BD6_40181.nc --l1b-b5 /path/to/S5P_OFFL_L1B_RA_BD5_40181.nc \
   --l1b-b3 /path/to/S5P_OFFL_L1B_RA_BD3_40181.nc --ir-uvn /path/to/S5P_RPRO_L1B_IR_UVN_40183.nc \
   --met data/orbit40181_met_full.metbin --dem cache/global_dem_025deg.bin \
   --phase auto --clear-uv 1 --aai-min 0.2 --uv-ler-max 0.34 \
-  --nc-out out/orbit40181_zero_l2_3band.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
+  --nc-out out/orbit40181_zero_l2_3band_v2.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
 
 # 3. Zero-L2 Bi-Layer Aerosol-Above-Cloud (Native UV-AAI >= 1.2 over clouds): 8,004 px in 25.1 s GPU
 #    Unlocks +4,635 Angola/SE-Atlantic smoke-above-cloud pixels (1.94 km) where KNMI outputs 0 pixels!
