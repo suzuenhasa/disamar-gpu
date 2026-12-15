@@ -32,6 +32,7 @@ Reads compressed Level-1B NetCDF4/HDF5 granules directly using multi-threaded ch
 | **Zero-L2 Fast + Full-Spectrum Raw-L1B** (`--full-spec 1`, Orbit 39588 & 40181) | `137,230` (`39588`) / `157,912` (`40181`) px (`0.00 s` extra I/O, `0` FP64 ops) | `67.3 s` / `76.9 s` (`2,038–2,053 px/s`) | `84.2 s` (`40181`) | Unused `725–734 nm` `H₂O` + `755→779 nm` O₂-free continuum + `665–715 nm` Red-Edge `NDVI` + `393.4 nm Ca II K` & `360 nm O4`: **Orbit 39588** all `med \|Δ\| 1.026 → 0.951 km (-7.4%)`, Veg/Forest **`0.811 → 0.721 km (-11.1%, r: 0.762 → 0.783)`**, NA Smoke **`1.178 → 1.059 km (-10.1%)`**, Thick Smoke `0.886 → 0.819 km (-7.6%, bias +0.204 → +0.122 km)`; **Orbit 40181** Thick Plumes `0.394 → 0.388 km (-1.5%)`, 3-Band Sahara Core **`0.721 → 0.701 km (-2.8%)`**, `0%` Dark Ocean regression |
 | **Zero-L2 + Same-Orbit Band-4 `477 nm O₄` + Band-7 `2.3 μm` SWIR** (`--l1b-b4 --l1b-b7 --ir-sir`) | `137,230` (`39588`) / `157,912` (`40181`) px (`0` FP64 ops) | `66.9 s` / `78.4 s` (`2,013–2,053 px/s`) | `91.8 s` (`39588`, `BD4 6.6 s` + `BD7 3.1 s`) | `477 nm O₂–O₂` `P²` height (`r = -0.43` Ocean / `-0.60` Land) + ocean `2.3 μm` SWIR coarse-dust vs smoke (`2.6×` ocean / `4.0×` desert-vs-forest): **Orbit 39588** ALL **`1.026 → 0.827 km (-19.4%)`**, Veg/Forest **`0.811 → 0.625 km (-22.9%, r: 0.762 → 0.801)`**, NA Smoke **`1.178 → 0.861 km (-26.9%)`**, Thick Smoke **`0.886 → 0.661 km (-25.4%)`**; **Orbit 40181** Dark Ocean `0.389 → 0.387 km`, Sahara Core `0.739 → 0.732 km`, Angola Smoke `0.481 → 0.480 km` |
 | **Zero-L2 + 13-Day GPU Dynamic Directional Surface Map** (`--build-surf-map` / `--surf-map`, Adaptive Live-Override) | `13` daily `RA_BD6` orbits (`112.7 s` GPU build, `254K` E–W BRDF cells) → blind Orbit `40181` (`157,912` Fast / `196,010` 5-Band) | `76.8 s` Fast / `289.8 s` 5-Band (`2,056` / `676 px/s`) | `87.5 s` / `309.3 s` | Zero KNMI DLER! Matches KNMI 5-year Sahara median **`0.4184` vs `0.4189`**. Adaptive live-override prior cuts **Fast** `Veg/Land` `-5.8%` (`0.676 → 0.636 km`), Sahara Core `-5.0%` (`0.739 → 0.702 km`), Angola Smoke `-2.5%` (`r: 0.475 → 0.539`); **5-Band Full Stack (`UV+BD4+O2B+O2A+SWIR+SurfMap`)** cuts Sahara Core **`0.721 → 0.662 km (-8.1%, bias +0.028 km)`**, Veg/Land **`0.563 → 0.531 km (-5.7%)`**, ALL `0.649 → 0.638 km` |
+| **Full Clear-Sky Swath Apples-to-Apples** (`--aai-min -999`, Zero AAI Filter, Zero KNMI L2) | `775,134` px (`40181`, `4.0×` KNMI) / `630,683` px (`39588`, `4.3×` KNMI) | `396.5 s` / `323.9 s` (`1,965–1,974 px/s`) | `620.7 s` / `459.2 s` | Captures **`97.5%` (`40181`) and `98.1%` (`39588`)** of KNMI's entire valid orbit + **`+586,929` / `+485,336` NEW px**: `40181` Thick Plumes **`med \|Δ\| = 0.331 km, r = 0.879`**, Plumes `0.419 km`; `39588` All Land **`0.491 km (bias -0.010 km, r = 0.792)`**, Plumes **`0.550 km, r = 0.830`** |
 | **6-Regime GPU Synthetic Identifiability Sweep** (`--osse-sweep 4000`) | `24,000` 3-layer atm × 4 OE configs (`96,000` retrievals) | `313.1 s` (`307 retr/s`) | `313.1 s` | Maps detection TP, clean/cirrus FP, `(AOD, Δz)` identifiability phase space, and 3-layer cirrus bias across all 6 regimes and 4 configurations |
 | **Polarized 3-Stokes** (`--stokes 3`, `[I, Q, U]`) | `2,000` stratified px | `25.6 s` (`78.1 px/s`) | `27.8 s` | Coulson–Dave–Sekera (1960) Rayleigh benchmark within `5×10⁻⁵` (`0.02%`); `med \|ΔALH\| = 0.403 km` |
 
@@ -264,7 +265,22 @@ Omit `--l2` completely to run end-to-end in a **single C++/CUDA command** from r
   --met data/orbit40181_met_full.metbin --dem cache/global_dem_025deg.bin \
   --bilayer 1 --aai-min 1.2 \
   --nc-out out/orbit40181_zero_l2_aac.nc --mode warp6 --stokes 1 --tile 128 --write-spectra 0
+# 4. Build Own 14-Day GPU Dynamic Directional Surface Map (~8.6 s/orbit) + Full Clear-Sky Swath (Zero AAI Filter, Zero L2):
+#    Orbit 40181: 775,134 px (4.0x KNMI, 97.5% overlap) in 396.5 s GPU | Thick Plumes: med |Δ| = 0.331 km, r = 0.879
+#    Orbit 39588: 630,683 px (4.3x KNMI, 98.1% overlap) in 323.9 s GPU | All Land: med |Δ| = 0.491 km, bias -0.010 km, r = 0.792
+./bin/disamar-swath-gpu --build-surf-map /path/to/preceding_14d_bd6_dir \
+  --ir-uvn /path/to/S5P_RPRO_L1B_IR_UVN_40183.nc --surf-map-out cache/surf14_40181_v2.surfmap
+
+./bin/disamar-swath-gpu \
+  --l1b /path/to/S5P_OFFL_L1B_RA_BD6_40181.nc --l1b-b3 /path/to/S5P_OFFL_L1B_RA_BD3_40181.nc \
+  --l1b-b4 /path/to/S5P_OFFL_L1B_RA_BD4_40181.nc --l1b-b7 /path/to/S5P_OFFL_L1B_RA_BD7_40181.nc \
+  --ir-uvn /path/to/S5P_RPRO_L1B_IR_UVN_40183.nc --ir-sir /path/to/S5P_RPRO_L1B_IR_SIR_40183.nc \
+  --met data/orbit40181_met_full.metbin --dem cache/global_dem_025deg.bin \
+  --phase auto --full-spec 1 --surf-map cache/surf14_40181_v2.surfmap --aai-min -999 --uv-ler-max 0.34 \
+  --nc-out out/orbit40181_zero_l2_fullswath.nc --mode warp6 --stokes 1 --tile 256 --write-spectra 0
 ```
+
+![Full Clear-Sky Swath Apples-to-Apples: Operational KNMI L2 vs Pure-C++/CUDA disamar-gpu + 13-Day GPU Surface Map](assets/operational_vs_disamar_gpu_fullswath.png)
 
 ![100% Zero-L2 Standalone Pipeline vs KNMI L2 on Unseen Orbit 40181](assets/orbit40181_zero_l2_comparison.png)
 
