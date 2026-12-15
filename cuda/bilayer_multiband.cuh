@@ -104,7 +104,8 @@ __global__ void k_init_bl_multiband(
     int Pn, bool has_uv, bool fit_cf, float uv_ssa_prior,
     const float* __restrict__ y_uv, const float* __restrict__ se_uv, const float* __restrict__ albp,
     float* __restrict__ x_init, float* __restrict__ x_prior,
-    float* __restrict__ cf_init = nullptr, float* __restrict__ cf_prior = nullptr)
+    float* __restrict__ cf_init = nullptr, float* __restrict__ cf_prior = nullptr,
+    const float* __restrict__ ctx3d = nullptr)
 {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= Pn) return;
@@ -122,6 +123,13 @@ __global__ void k_init_bl_multiband(
         if (has_uv && y_uv && se_uv && se_uv[p * N_UV + 4] < 1e5f) {
             float r388 = y_uv[p * N_UV + 4];
             cf0 = fminf(0.96f, fmaxf(0.20f, (r388 - 0.08f) / 0.52f));
+        }
+        // Anchor broken-cloud & overcast cf prior with absolute-calibrated 14x400m small_pixel_radiance!
+        if (ctx3d) {
+            float cf_sp = ctx3d[p * 4 + 3];
+            if (cf_sp >= 0.0f && cf_sp <= 1.0f) {
+                cf0 = fminf(1.0f, fmaxf(0.10f, cf_sp));
+            }
         }
         cf_init[p] = cf0;
         cf_prior[p] = cf0;
@@ -374,7 +382,8 @@ __global__ void k_oe_propose_bl_mb(
     const float* __restrict__ x_cur, const float* __restrict__ x_prior, const float* __restrict__ inv_sa, const float* __restrict__ gamma_arr,
     float* __restrict__ cost_cur_out, float* __restrict__ chi2_cur_out, float* __restrict__ x_trial_out,
     bool fit_cf = false, const float* __restrict__ FK_A_clr = nullptr, const float* __restrict__ FK_B_clr = nullptr,
-    const float* __restrict__ cf_cur = nullptr, const float* __restrict__ cf_prior = nullptr, float* __restrict__ cf_trial_out = nullptr)
+    const float* __restrict__ cf_cur = nullptr, const float* __restrict__ cf_prior = nullptr, float* __restrict__ cf_trial_out = nullptr,
+    const float* __restrict__ ctx3d = nullptr)
 {
     constexpr int NS = 9; // 0..7 + 8 = cf
     constexpr int NLOC = 1 + (NS * (NS + 1)) / 2 + NS + 1; // 1 + 45 + 9 + 1 = 56
@@ -489,7 +498,8 @@ __global__ void k_oe_propose_bl_mb(
         for (int i = 0; i < NS; ++i) { g[i] = sm[0][46 + i]; for (int j = i; j < NS; ++j) { H[i][j] = sm[0][id]; H[j][i] = sm[0][id]; ++id; } }
         double isa_all[NS], xc_all[NS], xp_all[NS];
         for (int i = 0; i < NX; ++i) { isa_all[i] = inv_sa[i]; xc_all[i] = x_cur[p*NX+i]; xp_all[i] = x_prior[p*NX+i]; }
-        isa_all[8] = fit_cf ? (1.0 / (0.35 * 0.35)) : 1.0e12;
+        double sig_cf = ctx3d ? 0.16 : 0.35;
+        isa_all[8] = fit_cf ? (1.0 / (sig_cf * sig_cf)) : 1.0e12;
         xc_all[8] = cf;
         xp_all[8] = (fit_cf && cf_prior) ? cf_prior[p] : 1.0;
 
@@ -561,7 +571,8 @@ __global__ void k_oe_accept_bl_mb(
     bool fit_cf = false, int trial_stClr = 5,
     float* __restrict__ FK_A_clr_cur = nullptr, const float* __restrict__ FK_A_clr_tr = nullptr,
     float* __restrict__ FK_B_clr_cur = nullptr, const float* __restrict__ FK_B_clr_tr = nullptr,
-    float* __restrict__ cf_cur = nullptr, const float* __restrict__ cf_trial = nullptr, const float* __restrict__ cf_prior = nullptr)
+    float* __restrict__ cf_cur = nullptr, const float* __restrict__ cf_trial = nullptr, const float* __restrict__ cf_prior = nullptr,
+    const float* __restrict__ ctx3d = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
@@ -613,7 +624,11 @@ __global__ void k_oe_accept_bl_mb(
         double c2 = sm[0], pt = 0.0;
         float n_eff = fmaxf(1.0f, sm_n[0]);
         for (int i = 0; i < NX; ++i) { double dx = x_trial[p*NX+i] - x_prior[p*NX+i]; pt += inv_sa[i] * dx * dx; }
-        if (fit_cf && cf_prior) { double dcf = cf - cf_prior[p]; pt += (1.0 / (0.35 * 0.35)) * dcf * dcf; }
+        if (fit_cf && cf_prior) {
+            double sig_cf = ctx3d ? 0.16 : 0.35;
+            double dcf = cf - cf_prior[p];
+            pt += (1.0 / (sig_cf * sig_cf)) * dcf * dcf;
+        }
         float ct = (float)(c2 + pt); iter_cnt[p] += 1; accepted = (ct < cost_cur[p]);
         if (accepted) {
             float dza = fabsf(x_trial[p*NX+0] - x_cur[p*NX+0]), dla = fabsf(x_trial[p*NX+1] - x_cur[p*NX+1]);
@@ -662,7 +677,7 @@ __global__ void k_oe_posterior_bl_mb(
     const float* __restrict__ x_cur, const float* __restrict__ inv_sa,
     float* __restrict__ diag_out, float* __restrict__ cov4x4_out,
     bool fit_cf = false, const float* __restrict__ FK_A_clr = nullptr, const float* __restrict__ FK_B_clr = nullptr,
-    const float* __restrict__ cf_cur = nullptr)
+    const float* __restrict__ cf_cur = nullptr, const float* __restrict__ ctx3d = nullptr)
 {
     constexpr int NS = 9;
     constexpr int NTRI = (NS * (NS + 1)) / 2; // 45
@@ -747,7 +762,8 @@ __global__ void k_oe_posterior_bl_mb(
             for (int j = i; j < NS; ++j) { H[i][j] = sm[0][id]; H[j][i] = sm[0][id]; ++id; }
         }
         for (int i = 0; i < NX; ++i) isa_all[i] = inv_sa[i];
-        isa_all[8] = fit_cf ? (1.0 / (0.35 * 0.35)) : 1.0e12;
+        double sig_cf = ctx3d ? 0.16 : 0.35;
+        isa_all[8] = fit_cf ? (1.0 / (sig_cf * sig_cf)) : 1.0e12;
         for (int i = 0; i < NS; ++i) {
             H[i][i] += isa_all[i];
             for (int j = 0; j < NS; ++j) Inv[i][j] = (i == j) ? 1.0 : 0.0;
