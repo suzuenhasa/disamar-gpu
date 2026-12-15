@@ -24,7 +24,7 @@ static constexpr int   MAX_BL_L = 4; // <= 2 cloud layers + <= 2 aerosol layers
 template<int M_MODES, bool DO_DELTAM>
 __device__ __forceinline__ void layer_dm_bilayer(
     float tg, float tr, float ta, float tc, float aer_ssa,
-    float& ts, float& ss, float& af, float& cf)
+    float& ts, float& ss, float& af, float& cf, int aer_sp = -1)
 {
     float t_sca = tr + ta * aer_ssa + tc * CLD_SSA;
     float t_tot = tg + tr + ta + tc;
@@ -32,7 +32,7 @@ __device__ __forceinline__ void layer_dm_bilayer(
     af = (t_sca > 1e-30f) ? (ta * aer_ssa / t_sca) : 0.0f;
     cf = (t_sca > 1e-30f) ? (tc * CLD_SSA / t_sca) : 0.0f;
     if constexpr (DO_DELTAM) {
-        float f  = af * c_hg_chi[M_MODES] + cf * c_cld_chi[M_MODES];
+        float f  = af * get_aer_chi(M_MODES, aer_sp) + cf * c_cld_chi[M_MODES];
         float sc = fmaxf(1e-6f, 1.0f - ssa * f);
         ts = sc * t_tot;
         ss = ((1.0f - f) * ssa) / sc;
@@ -109,11 +109,12 @@ __global__ void k_all_wl_base_bilayer(
     const float wl_n  = (wl_hr_nm[wl] - wl_ref_nm) / 6.0f;
     const float alb   = fminf(0.99f, fmaxf(0.001f, state_x[p*NX+2] + state_x[p*NX+3] * wl_n));
 
+    const int aer_sp = get_px_species(p);
+    const float aer_g1 = get_aer_chi(1, aer_sp);
     const float mu0 = fmaxf(1e-4f, cosf(sza_deg[p]*DEG2RAD)), muv = fmaxf(1e-4f, cosf(vza_deg[p]*DEG2RAD));
     const float cosT = -muv*mu0 - sqrtf(fmaxf(0.0f,1.0f-muv*muv))*sqrtf(fmaxf(0.0f,1.0f-mu0*mu0))*cosf(raa_deg[p]*DEG2RAD);
     const float P_ray = 1.0f + ray_beta2[wl]*(1.5f*cosT*cosT - 0.5f);
-    const float dhg_a = 1.0f + AER_G*AER_G - 2.0f*AER_G*cosT;
-    const float P_hg_a = (1.0f - AER_G*AER_G) / (dhg_a * sqrtf(dhg_a));
+    const float P_hg_a = eval_aer_phase(cosT, aer_sp);
     const float dhg_c = 1.0f + CLD_G*CLD_G - 2.0f*CLD_G*cosT;
     const float P_hg_c = (1.0f - CLD_G*CLD_G) / (dhg_c * sqrtf(dhg_c));
     const float inv_m = 1.0f/muv + 1.0f/mu0, pref = 0.25f/(muv + mu0);
@@ -190,7 +191,7 @@ __global__ void k_all_wl_base_bilayer(
             int li = l - lu0;
             t_sl[li]=tt; s_sl[li]=ssa; af_sl[li]=af; cf_sl[li]=cf;
             float rd, td, r0, t0, e0;
-            delta_eddington_2s(tt, ssa, af*AER_G + cf*CLD_G, 1.0f/ch[l], rd, td, r0, t0, e0);
+            delta_eddington_2s(tt, ssa, af*aer_g1 + cf*CLD_G, 1.0f/ch[l], rd, td, r0, t0, e0);
             float q = 1.0f/fmaxf(1e-6f, 1.0f - rd*Rd), u = e0*R0 + t0*Rd;
             if (calc_dA) { float tdq=td*q; dR0=tdq*(e0*dR0+(t0+rd*q*u)*dRd); dRd=tdq*tdq*dRd; }
             R0 = r0 + td*q*u; Rd = rd + td*td*q*Rd;
@@ -281,13 +282,14 @@ __global__ void k_assemble_anchor_bilayer(
         }
     }
 
+    const int aer_sp = get_px_species(p);
     const size_t p_lay_base = (size_t)p * N_LAY * N_hr + wl;
     float pg[N_LAY], pr[N_LAY];
     for (int l = 0; l < N_LAY; ++l) {
         float tg = tau_gas_all[p_lay_base + (size_t)l*N_hr], tr = tau_ray_all[p_lay_base + (size_t)l*N_hr];
         pg[l] = tg; pr[l] = tr;
         float ts, ss, af, cf;
-        layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, aod*wa[l], cod*wc[l], AER_SSA_DEF, ts, ss, af, cf);
+        layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, aod*wa[l], cod*wc[l], AER_SSA_DEF, ts, ss, af, cf, aer_sp);
         size_t oi = (size_t)pa*N_LAY + l;
         tau_anc[oi]=ts; ssa_anc[oi]=ss; af_anc[oi]=af; cf_anc[oi]=cf;
     }
@@ -299,16 +301,17 @@ __global__ void k_assemble_anchor_bilayer(
         const float mu0=fmaxf(1e-4f,cosf(sza_deg[p]*DEG2RAD)), muv=fmaxf(1e-4f,cosf(vza_deg[p]*DEG2RAD));
         const float cosT=-muv*mu0-sqrtf(fmaxf(0.0f,1.0f-muv*muv))*sqrtf(fmaxf(0.0f,1.0f-mu0*mu0))*cosf(raa_deg[p]*DEG2RAD);
         const float P_ray=1.0f+ray_beta2[wl]*(1.5f*cosT*cosT-0.5f);
-        const float dhg_a=1.0f+AER_G*AER_G-2.0f*AER_G*cosT, P_hg_a=(1.0f-AER_G*AER_G)/(dhg_a*sqrtf(dhg_a));
+        const float P_hg_a=eval_aer_phase(cosT, aer_sp);
         const float dhg_c=1.0f+CLD_G*CLD_G-2.0f*CLD_G*cosT, P_hg_c=(1.0f-CLD_G*CLD_G)/(dhg_c*sqrtf(dhg_c));
-        float Pp=1, Pc=cosT, shg_a=1+3*AER_G*cosT, shg_c=1+3*CLD_G*cosT, sone=1+3*cosT;
+        float Pp=1, Pc=cosT, shg_a=1+3*get_aer_chi(1, aer_sp)*cosT, shg_c=1+3*CLD_G*cosT, sone=1+3*cosT;
         for (int l=2;l<M_MODES;++l) {
             float Pn=((2*l-1)*cosT*Pc-(l-1)*Pp)/(float)l;
-            shg_a=fmaf((float)(2*l+1)*c_hg_chi[l], Pn, shg_a);
+            shg_a=fmaf((float)(2*l+1)*get_aer_chi(l, aer_sp), Pn, shg_a);
             shg_c=fmaf((float)(2*l+1)*c_cld_chi[l], Pn, shg_c);
             sone =fmaf((float)(2*l+1), Pn, sone);
             Pp=Pc; Pc=Pn;
         }
+        const float g_aL = get_aer_chi(M_MODES, aer_sp);
         const float inv_m=1.0f/muv+1.0f/mu0, pref=0.25f/(muv+mu0);
         auto eval_tms = [&](float za_v, float aod_v, float zc_v, float cod_v) -> float {
             float wwa[N_LAY], wwc[N_LAY], d1[N_LAY], d2[N_LAY]; int q0, q1;
@@ -321,7 +324,7 @@ __global__ void k_assemble_anchor_bilayer(
                 float ssa=(ttot>1e-30f)?(tsca/ttot):0.0f;
                 float af=(tsca>1e-30f)?(ta*AER_SSA_DEF/tsca):0.0f;
                 float cf=(tsca>1e-30f)?(tc*CLD_SSA/tsca):0.0f;
-                float f=af*c_hg_chi[M_MODES]+cf*c_cld_chi[M_MODES], sc=fmaxf(1e-6f,1.0f-ssa*f);
+                float f=af*g_aL+cf*c_cld_chi[M_MODES], sc=fmaxf(1e-6f,1.0f-ssa*f);
                 float ts=sc*ttot, ss=((1.0f-f)*ssa)/sc;
                 float Pex=(1.0f-af-cf)*P_ray + af*P_hg_a + cf*P_hg_c;
                 float Pdm=(f>0.0f)?(((1.0f-af-cf)*P_ray + af*shg_a + cf*shg_c - f*sone)/fmaxf(1e-6f, 1.0f-f)):P_ray;
@@ -366,29 +369,30 @@ __global__ void k_doubling_low_bilayer(
     size_t goi = ((size_t)p * N_LAY + l) * N_hr + wl;
     float tg = tau_gas_all[goi], tr = tau_ray_all[goi];
     float wa = w_aer_arr[p*N_LAY+l], wc = w_cld_arr[p*N_LAY+l];
+    const int aer_sp = get_px_species(p);
     float ta = expf(state_x[p*NX+1]) * wa, tc = expf(state_x[p*NX+7]) * wc;
     float ts, ss, af, cf;
-    layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta, tc, AER_SSA_DEF, ts, ss, af, cf);
+    layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta, tc, AER_SSA_DEF, ts, ss, af, cf, aer_sp);
 
     __shared__ float R[N2], Tm[N2], R0[N2], T0[N2], E[N], D[N2], Q[N2], AB[N2], U[N2], Rn[N2], Tn[N2];
     __shared__ int base_nd;
     const float *pb_m = pb + (size_t)(p*M_MODES+m)*M_MODES*N, *mb_m = mb + (size_t)(p*M_MODES+m)*M_MODES*N;
-    build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts, ss, af, ray_beta2[wl], thresh_low, u_arr+p*N, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, -1, &base_nd, cf);
+    build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts, ss, af, ray_beta2[wl], thresh_low, u_arr+p*N, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, -1, &base_nd, cf, aer_sp);
     size_t doff = ((size_t)(pa*3+m)*MAX_BL_L + a_idx)*N2 + threadIdx.x;
     if (threadIdx.x < N2) { R_act_low[doff]=R[threadIdx.x]; T_act_low[doff]=Tm[threadIdx.x]; R0[threadIdx.x]=R[threadIdx.x]; T0[threadIdx.x]=Tm[threadIdx.x]; }
     __syncthreads();
     if (need_jac) {
         if (wa > 0.0f) {
             float h = fmaxf(1e-4f, 2.5e-3f*ta), ts_p, ss_p, af_p, cf_p;
-            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta+h, tc, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p);
-            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, ray_beta2[wl], thresh_low, u_arr+p*N, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, base_nd, nullptr, cf_p);
+            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta+h, tc, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p, aer_sp);
+            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, ray_beta2[wl], thresh_low, u_arr+p*N, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, base_nd, nullptr, cf_p, aer_sp);
             if (threadIdx.x < N2) { dR_da_low[doff]=(R[threadIdx.x]-R0[threadIdx.x])/h; dT_da_low[doff]=(Tm[threadIdx.x]-T0[threadIdx.x])/h; }
         } else if (threadIdx.x < N2) { dR_da_low[doff]=0.0f; dT_da_low[doff]=0.0f; }
         __syncthreads();
         if (wc > 0.0f) {
             float h = fmaxf(1e-3f, 2.5e-3f*tc), ts_p, ss_p, af_p, cf_p;
-            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta, tc+h, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p);
-            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, ray_beta2[wl], thresh_low, u_arr+p*N, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, base_nd, nullptr, cf_p);
+            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta, tc+h, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p, aer_sp);
+            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, ray_beta2[wl], thresh_low, u_arr+p*N, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, base_nd, nullptr, cf_p, aer_sp);
             if (threadIdx.x < N2) { dR_dc_low[doff]=(R[threadIdx.x]-R0[threadIdx.x])/h; dT_dc_low[doff]=(Tm[threadIdx.x]-T0[threadIdx.x])/h; }
         } else if (threadIdx.x < N2) { dR_dc_low[doff]=0.0f; dT_dc_low[doff]=0.0f; }
     }
@@ -635,8 +639,9 @@ __global__ void k_sos_low_bilayer_adjoint(
             for (int k=0;k<NG;++k) { Fs+=get_w<NG>(k)*S_dn_s[0][k]; Fv+=get_w<NG>(k)*S_dn_v[0][k]; }
             dr_dalb_out[pa] = Fs * Fv;
         }
+        const int aer_sp = get_px_species(p);
         float aod = expf(state_x[p*NX+1]), cod = expf(state_x[p*NX+7]);
-        float dts_da = DO_DELTAM ? (1.0f - AER_SSA_DEF * c_hg_chi[M_MODES]) : 1.0f;
+        float dts_da = DO_DELTAM ? (1.0f - AER_SSA_DEF * get_aer_chi(M_MODES, aer_sp)) : 1.0f;
         float dts_dc = DO_DELTAM ? (1.0f - CLD_SSA     * c_cld_chi[M_MODES]) : 1.0f;
         df64 dr_dza(0,0), dr_da(0,0), dr_dzc(0,0), dr_dc(0,0);
         for (int a = 0; a < n_al; ++a) {
@@ -715,13 +720,14 @@ __global__ void k_rt_high_bilayer_adjoint(
     __shared__ float E_sl[MAX_HI][N], att_s[MAX_HI+1], att_v[MAX_HI+1], sh_n0, sh_nk;
     __shared__ int act_nd[MAX_BL_L];
 
+    const int aer_sp = get_px_species(p);
     const float *pb_m = pb+(size_t)(p*M_MODES+m)*M_MODES*N, *mb_m = mb+(size_t)(p*M_MODES+m)*M_MODES*N, rb2 = ray_beta2[wl];
     for (int a = 0; a < n_al; ++a) {
         int l = bl_act[p*5 + 1 + a];
         int s = a + ((a >= nc && has_mid) ? 1 : 0);
         size_t oi = (size_t)pa*N_LAY + l;
         build_layer_rt<NG, M_MODES, DO_DELTAM>(m, tau_anc[oi], ssa_anc[oi], af_anc[oi], rb2, thresh_high,
-            u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, -1, &act_nd[a], cf_anc[oi]);
+            u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, -1, &act_nd[a], cf_anc[oi], aer_sp);
         if (tid < N2) { R_act[a][tid]=R[tid]; T_act[a][tid]=Tm[tid]; }
         if (tid < N) E_sl[s][tid]=expf(-fminf(80.0f, tau_anc[oi]*((tid==NG+1)?chapman_M[p*N_LAY+l]:(1.0f/u_px[tid]))));
         __syncthreads();
@@ -818,7 +824,7 @@ __global__ void k_rt_high_bilayer_adjoint(
     }
 
     float aod = expf(state_x[p*NX+1]), cod = expf(state_x[p*NX+7]);
-    float dts_da = DO_DELTAM ? (1.0f - AER_SSA_DEF * c_hg_chi[M_MODES]) : 1.0f;
+    float dts_da = DO_DELTAM ? (1.0f - AER_SSA_DEF * get_aer_chi(M_MODES, aer_sp)) : 1.0f;
     float dts_dc = DO_DELTAM ? (1.0f - CLD_SSA     * c_cld_chi[M_MODES]) : 1.0f;
     df64 dr_dza(0,0), dr_da(0,0), dr_dzc(0,0), dr_dc(0,0);
     for (int a = 0; a < n_al; ++a) {
@@ -833,8 +839,8 @@ __global__ void k_rt_high_bilayer_adjoint(
 
         if (wa > 0.0f) {
             float h = fmaxf(1e-4f, 2.5e-3f*ta), ts_p, ss_p, af_p, cf_p;
-            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta+h, tc, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p);
-            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, rb2, thresh_high, u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, act_nd[a], nullptr, cf_p);
+            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta+h, tc, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p, aer_sp);
+            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, rb2, thresh_high, u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, act_nd[a], nullptr, cf_p, aer_sp);
             if (tid < N2) { R_act[a][tid]=(R[tid]-r0_sav)/h; T_act[a][tid]=(Tm[tid]-t0_sav)/h; }
             __syncthreads();
             if (tid == 0) {
@@ -857,8 +863,8 @@ __global__ void k_rt_high_bilayer_adjoint(
         }
         if (wc > 0.0f) {
             float h = fmaxf(1e-3f, 2.5e-3f*tc), ts_p, ss_p, af_p, cf_p;
-            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta, tc+h, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p);
-            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, rb2, thresh_high, u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, act_nd[a], nullptr, cf_p);
+            layer_dm_bilayer<M_MODES, DO_DELTAM>(tg, tr, ta, tc+h, AER_SSA_DEF, ts_p, ss_p, af_p, cf_p, aer_sp);
+            build_layer_rt<NG, M_MODES, DO_DELTAM>(m, ts_p, ss_p, af_p, rb2, thresh_high, u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2, pb_m, mb_m, R, Tm, E, D, Q, AB, U, Rn, Tn, act_nd[a], nullptr, cf_p, aer_sp);
             if (tid < N2) { R_act[a][tid]=(R[tid]-r0_sav)/h; T_act[a][tid]=(Tm[tid]-t0_sav)/h; }
             __syncthreads();
             if (tid == 0) {

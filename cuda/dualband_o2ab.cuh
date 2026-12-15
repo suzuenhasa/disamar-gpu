@@ -35,13 +35,20 @@ __global__ void k_pack_band6_state(
 __global__ void k_pack_band5_state(
     int n_act, const int* __restrict__ act_list,
     const float* __restrict__ x_joint, float ln_aod_b5_shift,
-    float* __restrict__ x_b5_out)
+    float* __restrict__ x_b5_out,
+    const float* __restrict__ extra_x = nullptr, bool clear_uv = false)
 {
     int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if (ai >= n_act) return;
     int p = act_list[ai];
+    int aer_sp = get_px_species(p);
+    constexpr float LN_760_687 = 0.10097455f;
+    float alpha = (aer_sp >= 0) ? get_px_angstrom(aer_sp, 1.5f) : (ln_aod_b5_shift / LN_760_687);
+    if (clear_uv && extra_x) {
+        alpha = fminf(2.4f, fmaxf(-0.2f, alpha + extra_x[p*3 + 2]));
+    }
     x_b5_out[p*NX+0] = x_joint[p*NX+0];
-    x_b5_out[p*NX+1] = x_joint[p*NX+1] + ln_aod_b5_shift;
+    x_b5_out[p*NX+1] = x_joint[p*NX+1] + alpha * LN_760_687;
     x_b5_out[p*NX+2] = x_joint[p*NX+6];
     x_b5_out[p*NX+3] = x_joint[p*NX+7];
     x_b5_out[p*NX+4] = 0.0f;
@@ -69,6 +76,206 @@ __global__ void k_init_dualband_b5_state(
     x_prior[p*NX+4] = 0.0f;   x_init[p*NX+4] = 0.0f;
     x_prior[p*NX+6] = alb_b0; x_init[p*NX+6] = alb_b0;
     x_prior[p*NX+7] = 0.0f;   x_init[p*NX+7] = 0.0f;
+}
+
+// Initialize Clear-Sky UV extra states [A_uv_388, SSA_388, d_alpha] dynamically from live Band-5 albedo (ZERO DLER!)
+__global__ void k_init_clear_uv_extra(
+    int Pn, float uv_ssa_prior,
+    const float* __restrict__ x_init,
+    float* __restrict__ extra_c, float* __restrict__ extra_p)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= Pn) return;
+    float alb_b0 = x_init[p*NX + 6];
+    float a_uv0 = fminf(0.16f, fmaxf(0.03f, 0.045f + 0.13f * alb_b0));
+    extra_c[p*3 + 0] = a_uv0;         extra_p[p*3 + 0] = a_uv0;
+    extra_c[p*3 + 1] = uv_ssa_prior;  extra_p[p*3 + 1] = uv_ssa_prior;
+    extra_c[p*3 + 2] = 0.0f;          extra_p[p*3 + 2] = 0.0f;
+}
+
+// ============================================================================
+// Clear-Sky Exact 5-Wavelength UV Adding-Doubling RT Kernel (354..388 nm)
+// Coupled directly into O2-A + O2-B Clear-Sky Optimal Estimation (--clear-uv 1)
+// Output FK_uv_out: [n_act, stride, N_UV] where stride = need_jac ? 6 : 1
+//   0: R_uv, 1: dR/dz_aer, 2: dR/dln_aod, 3: dR/dA_uv, 4: dR/dSSA_388, 5: dR/d_alpha
+// ============================================================================
+template<int NG, int M_MODES, bool DO_DELTAM>
+__global__ void k_uv5_clearsky_rt(
+    int n_act, int N_hr_A, bool need_jac,
+    float uv_alpha_def, float uv_aae_def, float thresh_low,
+    const int* __restrict__ act_list, const float* __restrict__ state_x, const float* __restrict__ extra_x,
+    const float* __restrict__ tau_ray_A, const float* __restrict__ z_lev, const float* __restrict__ chapman_M,
+    const float* __restrict__ sza_deg, const float* __restrict__ vza_deg, const float* __restrict__ raa_deg,
+    const float* __restrict__ u_arr, const float* __restrict__ dmup, const float* __restrict__ dmum, const uint8_t* __restrict__ dmus,
+    const float* __restrict__ pb, const float* __restrict__ mb,
+    float* __restrict__ FK_uv_out)
+{
+    constexpr int N = NG + 2, N2 = N * N;
+    int bid = blockIdx.x;
+    if (bid >= n_act * N_UV) return;
+    int ai = bid / N_UV, iw = bid % N_UV;
+    int p = act_list[ai];
+    int tid = threadIdx.x;
+
+    const int aer_sp = get_px_species(p);
+    const float wl    = c_uv_wl[iw];
+    const float rrat  = c_uv_ray_ratio[iw];
+    const float beta2 = c_uv_ray_beta2[iw];
+    const float alpha_base = get_px_angstrom(aer_sp, uv_alpha_def);
+    const float aae_px     = get_px_aae(aer_sp, uv_aae_def);
+    const float abs_scale  = powf(388.0f / wl, aae_px);
+    const float alb_slope  = (aer_sp == 0) ? 0.0035f : 0.0010f; // Desert sand darkens slightly toward 354 nm
+
+    const float za0      = state_x[p*NX + 0];
+    const float la0_v    = state_x[p*NX + 1];
+    const float auv0     = fminf(0.40f, fmaxf(0.005f, extra_x[p*3 + 0]));
+    const float ssa388_0 = fminf(0.999f, fmaxf(0.68f, extra_x[p*3 + 1]));
+    const float alp0     = fminf(2.4f,  fmaxf(-0.2f, alpha_base + extra_x[p*3 + 2]));
+
+    const float mu0 = fmaxf(1e-4f, cosf(sza_deg[p]*DEG2RAD));
+    const float muv = fmaxf(1e-4f, cosf(vza_deg[p]*DEG2RAD));
+    const float raa_rad = raa_deg[p] * DEG2RAD;
+    const float cosT = -muv*mu0 - sqrtf(fmaxf(0.0f,1.0f-muv*muv))*sqrtf(fmaxf(0.0f,1.0f-mu0*mu0))*cosf(raa_rad);
+    const float P_ray = 1.0f + beta2 * (1.5f*cosT*cosT - 0.5f);
+    const float P_hg_a = eval_aer_phase(cosT, aer_sp);
+    float Pp = 1.0f, Pc = cosT, shg_a = 1.0f + 3.0f*get_aer_chi(1, aer_sp)*cosT, sone = 1.0f + 3.0f*cosT;
+    for (int l = 2; l < M_MODES; ++l) {
+        float Pn_l = ((2*l - 1)*cosT*Pc - (l - 1)*Pp) / (float)l;
+        shg_a = fmaf((float)(2*l+1)*get_aer_chi(l, aer_sp), Pn_l, shg_a);
+        sone  = fmaf((float)(2*l+1), Pn_l, sone);
+        Pp = Pc; Pc = Pn_l;
+    }
+    const float g_aL = get_aer_chi(M_MODES, aer_sp);
+    const float inv_m = 1.0f/muv + 1.0f/mu0, pref = 0.25f/(muv + mu0);
+
+    __shared__ float s_tr[N_LAY], s_ch[N_LAY], s_zl[N_LAY+1];
+    if (tid < N_LAY) {
+        s_tr[tid] = tau_ray_A[((size_t)p * N_LAY + tid) * N_hr_A + 0] * rrat;
+        s_ch[tid] = chapman_M[p * N_LAY + tid];
+    }
+    if (tid <= N_LAY) s_zl[tid] = z_lev[p * (N_LAY + 1) + tid];
+    __syncthreads();
+
+    __shared__ float Rt[N2], Rb[N2], Td[N2], Tu[N2], Ea[N];
+    __shared__ float LR[N2], LT[N2], EL[N], D[N2], Q[N2], AB[N2], U[N2], Rn[N2], Tn[N2];
+    __shared__ float s_wa[N_LAY];
+    __shared__ int s_lu0, s_lu1;
+    __shared__ float s_rm_acc, s_rm_m0;
+
+    const float* u_px = u_arr + p * N;
+
+    auto eval_uv_clr = [&](float za, float ln_aod, float auv, float ssa388, float alpha_v, bool only_m0) -> float {
+        const float aod_uv = expf(ln_aod) * powf(760.0f / wl, alpha_v);
+        const float ssa_uv = fminf(0.9999f, fmaxf(0.50f, 1.0f - (1.0f - ssa388) * abs_scale));
+        const float alb_wl = fminf(0.45f, fmaxf(0.005f, auv * (1.0f - alb_slope * (388.0f - wl))));
+
+        if (tid == 0) {
+            float dm1[N_LAY], dm2[N_LAY];
+            int ia0, ia1;
+            compute_aerosol_box(za, AER_DZ_DEF, s_zl, s_wa, dm1, dm2, ia0, ia1);
+            s_lu0 = ia0;
+            s_lu1 = min(K_TROPO - 1, ia1);
+            s_rm_acc = 0.0f;
+        }
+        __syncthreads();
+        const int lu0 = s_lu0, lu1 = s_lu1;
+
+        float tr_bot = 0.0f, ch_bot_num = 0.0f;
+        for (int l = 0; l < lu0; ++l) { tr_bot += s_tr[l]; ch_bot_num += s_tr[l] * s_ch[l]; }
+        float ch_bot = (tr_bot > 1e-12f) ? (ch_bot_num / tr_bot) : s_ch[0];
+
+        float tr_top = 0.0f, ch_top_num = 0.0f;
+        for (int l = lu1 + 1; l < N_LAY; ++l) { tr_top += s_tr[l]; ch_top_num += s_tr[l] * s_ch[l]; }
+        float ch_top = (tr_top > 1e-12f) ? (ch_top_num / tr_top) : s_ch[N_LAY - 1];
+
+        const int m_end = only_m0 ? 1 : 3;
+        for (int m = 0; m < m_end; ++m) {
+            const float *pb_m = pb + (size_t)(p*M_MODES + m)*M_MODES*N;
+            const float *mb_m = mb + (size_t)(p*M_MODES + m)*M_MODES*N;
+
+            if (tid < N2) {
+                int i = tid / N, j = tid % N;
+                float rs = (m == 0) ? (alb_wl * get_w<NG>(i) * get_w<NG>(j)) : 0.0f;
+                Rt[tid] = rs; Rb[tid] = rs; Td[tid] = 0.0f; Tu[tid] = 0.0f;
+            }
+            if (tid < N) Ea[tid] = 0.0f;
+            __syncthreads();
+
+            auto stack_slab = [&](float ts, float ss, float af, float ch_l) {
+                if (ts <= 1e-9f) return;
+                build_layer_rt<NG, M_MODES, DO_DELTAM>(
+                    m, ts, ss, af, beta2, thresh_low, u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2,
+                    pb_m, mb_m, LR, LT, EL, D, Q, AB, U, Rn, Tn, -1, nullptr, 0.0f, aer_sp);
+                if (tid < N) EL[tid] = expf(-fminf(80.0f, ts * ((tid == NG+1) ? ch_l : (1.0f/u_px[tid]))));
+                __syncthreads();
+                add_ray_inhom<NG>(Rt, Rb, Td, Tu, Ea, LR, LR, LT, LT, EL, Rt, Rb, Td, Tu, Ea, D, Q, AB, U, Rn, Tn);
+            };
+
+            stack_slab(tr_bot, 1.0f, 0.0f, ch_bot);
+            for (int l = lu0; l <= lu1; ++l) {
+                float ta = aod_uv * s_wa[l], tr = s_tr[l];
+                float ts, ss, af;
+                layer_dm_from_taer<M_MODES, DO_DELTAM>(0.0f, tr, ta, ssa_uv, ts, ss, af, aer_sp);
+                stack_slab(ts, ss, af, s_ch[l]);
+            }
+            stack_slab(tr_top, 1.0f, 0.0f, ch_top);
+
+            if (tid == 0) {
+                float wt = (m == 0) ? 1.0f : 2.0f;
+                float contrib = wt * Rt[NG * N + (NG + 1)] * cosf((float)m * raa_rad);
+                if (m == 0) s_rm_m0 = contrib;
+                s_rm_acc += contrib;
+            }
+            __syncthreads();
+        }
+
+        if (!only_m0 && tid == 0) {
+            if constexpr (DO_DELTAM) {
+                float cve = 0.0f, cse = 0.0f, cvd = 0.0f, csd = 0.0f;
+                float re = 0.0f, rd = 0.0f;
+                for (int l = N_LAY - 1; l >= 0; --l) {
+                    float tr = s_tr[l], ta = aod_uv * s_wa[l];
+                    float tsca = tr + ta * ssa_uv;
+                    float ttot = tr + ta;
+                    float ssa = (ttot > 1e-30f) ? (tsca / ttot) : 0.0f;
+                    float af  = (tsca > 1e-30f) ? (ta * ssa_uv / tsca) : 0.0f;
+                    float f = af * g_aL;
+                    float sc = fmaxf(1e-6f, 1.0f - ssa * f);
+                    float ts = sc * ttot, ss = ((1.0f - f) * ssa) / sc;
+                    float Pex = (1.0f - af) * P_ray + af * P_hg_a;
+                    float Pdm = (f > 0.0f) ? (((1.0f - af) * P_ray + af * shg_a - f * sone) / fmaxf(1e-6f, 1.0f - f)) : P_ray;
+                    re += pref * ssa * Pex * (-expm1f(-ttot*inv_m)) * expf(-fminf(80.0f, cve + cse));
+                    rd += pref * ss  * Pdm * (-expm1f(-ts  *inv_m)) * expf(-fminf(80.0f, cvd + csd));
+                    float Ml = s_ch[l];
+                    cve += ttot/muv; cse += ttot*Ml; cvd += ts/muv; csd += ts*Ml;
+                }
+                s_rm_acc += (re - rd);
+            }
+        }
+        __syncthreads();
+        return only_m0 ? s_rm_m0 : s_rm_acc;
+    };
+
+    const int stride = need_jac ? 6 : 1;
+    float R0 = eval_uv_clr(za0, la0_v, auv0, ssa388_0, alp0, false);
+    float m0_base = s_rm_m0;
+    if (tid == 0) FK_uv_out[(ai * stride + 0) * N_UV + iw] = R0;
+    if (need_jac) {
+        const float hz = 5e-3f, ha = 5e-3f, hA = 2e-3f, hs = 2e-3f, halp = 5e-3f;
+        float R_za  = eval_uv_clr(za0 + hz, la0_v,      auv0,      ssa388_0, alp0,        false);
+        float R_la  = eval_uv_clr(za0,      la0_v + ha, auv0,      ssa388_0, alp0,        false);
+        // Lambertian surface albedo only affects m=0!
+        float R_m0A = eval_uv_clr(za0,      la0_v,      auv0 + hA, ssa388_0, alp0,        true);
+        float R_ssa = eval_uv_clr(za0,      la0_v,      auv0,      fminf(0.9999f, ssa388_0 + hs), alp0, false);
+        float R_alp = eval_uv_clr(za0,      la0_v,      auv0,      ssa388_0, alp0 + halp, false);
+        if (tid == 0) {
+            FK_uv_out[(ai * stride + 1) * N_UV + iw] = (R_za  - R0)      / hz;
+            FK_uv_out[(ai * stride + 2) * N_UV + iw] = (R_la  - R0)      / ha;
+            FK_uv_out[(ai * stride + 3) * N_UV + iw] = (R_m0A - m0_base) / hA;
+            FK_uv_out[(ai * stride + 4) * N_UV + iw] = (R_ssa - R0)      / hs;
+            FK_uv_out[(ai * stride + 5) * N_UV + iw] = (R_alp - R0)      / halp;
+        }
+    }
 }
 
 __global__ void k_make_sim_b5_truth_state(
@@ -266,7 +473,7 @@ __global__ void k_convolve_sif_per_row(
     K_sif_out[(size_t)p * N_nom + k] = (3.14159265358979323846f * dau2 / (mu0 * e0_mw)) * tup;
 }
 
-// Coupled O2-A + O2-B (+ optional SIF_687 / SIF_760 + quadratic Band-5 red-edge A2_B) Rodgers LM kernel
+// Coupled O2-A + O2-B (+ optional SIF_687/SIF_760 OR Clear-Sky UV 354-388nm [A_uv, SSA_388, d_alpha]) Rodgers LM kernel
 __global__ void k_oe_propose_dualband(
     int n_act, int N_nom_A, int N_nom_B, const int* __restrict__ act_list,
     const float* __restrict__ y_A, const float* __restrict__ se_A, const float* __restrict__ FK_A,
@@ -278,12 +485,15 @@ __global__ void k_oe_propose_dualband(
     const float* __restrict__ x_cur, const float* __restrict__ x_prior, const float* __restrict__ inv_sa, const float* __restrict__ gamma_arr,
     float* __restrict__ cost_cur_out, float* __restrict__ chi2_cur_out, float* __restrict__ x_trial_out,
     int fit_sif = 0, const float* __restrict__ K_sif_A = nullptr, const float* __restrict__ K_sif_B = nullptr,
-    const float* __restrict__ sif_cur = nullptr, float* __restrict__ sif_trial_out = nullptr)
+    const float* __restrict__ sif_cur = nullptr, float* __restrict__ sif_trial_out = nullptr,
+    bool clear_uv = false, const float* __restrict__ y_uv = nullptr, const float* __restrict__ se_uv = nullptr,
+    const float* __restrict__ FK_uv = nullptr, const float* __restrict__ extra_prior = nullptr)
 {
-    constexpr int NS = 11; // 0..7 standard dual-band, 8 = SIF_687 (O2-B), 9 = SIF_760 (O2-A), 10 = A2_B (quadratic red-edge)
+    constexpr int NS = 11; // 0..7 standard dual-band; 8..10 = [SIF_687, SIF_760, A2_B] OR [A_uv, SSA_388, d_alpha]
     constexpr int NLOC = 1 + (NS * (NS + 1)) / 2 + NS + 1; // 1 + 66 + 11 + 1 = 79
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
+    const bool do_cuv = clear_uv && (fit_sif == 0) && y_uv && se_uv && FK_uv && sif_cur && extra_prior;
 
     int nA = N_nom_A; const float* wA = wl_A;
     if (nat_wl_A && gpx_idx) { int gx = gpx_idx[p]; nA = nat_n_A[gx]; wA = nat_wl_A + (size_t)gx * N_nom_A; }
@@ -304,6 +514,9 @@ __global__ void k_oe_propose_dualband(
     const float sif_b = (KSB && sif_cur) ? sif_cur[p*3+0] : 0.0f;
     const float sif_a = (KSA && sif_cur) ? sif_cur[p*3+1] : 0.0f;
     const float a2_b  = (KSB && sif_cur) ? sif_cur[p*3+2] : 0.0f;
+    const float ex0   = do_cuv ? sif_cur[p*3+0] : sif_b;
+    const float ex1   = do_cuv ? sif_cur[p*3+1] : sif_a;
+    const float ex2   = do_cuv ? sif_cur[p*3+2] : a2_b;
     float loc[NLOC] = {0};
 
     // Band 6 (O2-A) contribution
@@ -329,11 +542,11 @@ __global__ void k_oe_propose_dualband(
         float w = 1.0f / fmaxf(1e-12f, sb[k]);
         float uc = (wB[k] - 689.15f) / 3.65f;
         float p2 = 0.5f * (3.0f * uc * uc - 1.0f);
-        float ka2 = KSB ? (KB2[k] * p2) : 0.0f;
+        float ka2 = KSB ? (KB2[k] * p2) : (do_cuv ? (0.10097455f * KB1[k]) : 0.0f);
         float dF = eval_dF_dl(FB, wB, k, nB);
         if (KSB) dF += sif_b * eval_dF_dl(KSB, wB, k, nB);
         float ksb = KSB ? KSB[k] : 0.0f;
-        float r = yb[k] - (FB[k] + sif_b * ksb + a2_b * ka2 + dl_B * dF);
+        float r = yb[k] - (FB[k] + sif_b * ksb + (KSB ? (a2_b * ka2) : 0.0f) + dl_B * dF);
         float kv[NS] = {KB0[k], KB1[k], 0.0f, 0.0f, dF, 0.0f, KB2[k], KB3[k], ksb, 0.0f, ka2};
         loc[0] += w * r * r;
         loc[NLOC - 1] += 1.0f;
@@ -341,6 +554,28 @@ __global__ void k_oe_propose_dualband(
         for (int i = 0; i < NS; ++i) {
             loc[67 + i] += w * kv[i] * r;
             for (int j = i; j < NS; ++j) loc[id++] += w * kv[i] * kv[j];
+        }
+    }
+    // Band 3 (UV 354..388 nm) clear-sky joint contribution
+    if (do_cuv) {
+        const float *yuv = y_uv + (size_t)p * N_UV, *suv = se_uv + (size_t)p * N_UV;
+        const float *Fuv = FK_uv + (size_t)(p*6+0)*N_UV;
+        const float *Kuz = FK_uv + (size_t)(p*6+1)*N_UV, *Kua = FK_uv + (size_t)(p*6+2)*N_UV;
+        const float *KuA = FK_uv + (size_t)(p*6+3)*N_UV, *Kus = FK_uv + (size_t)(p*6+4)*N_UV;
+        const float *Kul = FK_uv + (size_t)(p*6+5)*N_UV;
+        for (int k = tid; k < N_UV; k += blockDim.x) {
+            if (suv[k] > 1e5f) continue;
+            float flr = 0.015f * fmaxf(yuv[k], 0.05f);
+            float w = 1.0f / fmaxf(1e-12f, suv[k] + flr * flr);
+            float r = yuv[k] - Fuv[k];
+            float kv[NS] = {Kuz[k], Kua[k], 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, KuA[k], Kus[k], Kul[k]};
+            loc[0] += w * r * r;
+            loc[NLOC - 1] += 1.0f;
+            int id = 1;
+            for (int i = 0; i < NS; ++i) {
+                loc[67 + i] += w * kv[i] * r;
+                for (int j = i; j < NS; ++j) loc[id++] += w * kv[i] * kv[j];
+            }
         }
     }
 
@@ -356,14 +591,20 @@ __global__ void k_oe_propose_dualband(
         for (int i = 0; i < NS; ++i) { g[i] = sm[0][67 + i]; for (int j = i; j < NS; ++j) { H[i][j] = sm[0][id]; H[j][i] = sm[0][id]; ++id; } }
         double inv_sa_all[NS];
         for (int i = 0; i < NX; ++i) inv_sa_all[i] = inv_sa[i];
-        inv_sa_all[8]  = (fit_sif >= 1) ? (1.0 / (4.0 * 4.0))   : 1.0e12;
-        inv_sa_all[9]  = (fit_sif >= 2) ? (1.0 / (4.0 * 4.0))   : 1.0e12;
-        inv_sa_all[10] = (fit_sif >= 1) ? (1.0 / (0.04 * 0.04)) : 1.0e12;
+        if (do_cuv) {
+            inv_sa_all[8]  = 1.0 / (0.06 * 0.06); // A_uv_388 live albedo prior
+            inv_sa_all[9]  = 1.0 / (0.06 * 0.06); // SSA_388 live UV absorption prior
+            inv_sa_all[10] = 1.0 / (0.35 * 0.35); // d_alpha live Angstrom offset prior
+        } else {
+            inv_sa_all[8]  = (fit_sif >= 1) ? (1.0 / (4.0 * 4.0))   : 1.0e12;
+            inv_sa_all[9]  = (fit_sif >= 2) ? (1.0 / (4.0 * 4.0))   : 1.0e12;
+            inv_sa_all[10] = (fit_sif >= 1) ? (1.0 / (0.04 * 0.04)) : 1.0e12;
+        }
         double xc_all[NS], xp_all[NS];
         for (int i = 0; i < NX; ++i) { xc_all[i] = x_cur[p*NX+i]; xp_all[i] = x_prior[p*NX+i]; }
-        xc_all[8] = sif_b; xp_all[8] = 0.0;
-        xc_all[9] = sif_a; xp_all[9] = 0.0;
-        xc_all[10] = a2_b; xp_all[10] = 0.0;
+        xc_all[8]  = ex0; xp_all[8]  = do_cuv ? extra_prior[p*3+0] : 0.0;
+        xc_all[9]  = ex1; xp_all[9]  = do_cuv ? extra_prior[p*3+1] : 0.0;
+        xc_all[10] = ex2; xp_all[10] = do_cuv ? extra_prior[p*3+2] : 0.0;
 
         for (int i = 0; i < NS; ++i) {
             double dx = xc_all[i] - xp_all[i], isa = inv_sa_all[i];
@@ -399,9 +640,15 @@ __global__ void k_oe_propose_dualband(
         dx[5] = fmax(-0.015, fmin(0.015, dx[5]));
         dx[6] = fmax(-0.2, fmin(0.2, dx[6]));
         dx[7] = fmax(-0.1, fmin(0.1, dx[7]));
-        dx[8] = fmax(-3.0, fmin(3.0, dx[8]));
-        dx[9] = fmax(-3.0, fmin(3.0, dx[9]));
-        dx[10] = fmax(-0.05, fmin(0.05, dx[10]));
+        if (do_cuv) {
+            dx[8]  = fmax(-0.08, fmin(0.08, dx[8]));
+            dx[9]  = fmax(-0.05, fmin(0.05, dx[9]));
+            dx[10] = fmax(-0.35, fmin(0.35, dx[10]));
+        } else {
+            dx[8]  = fmax(-3.0,  fmin(3.0,  dx[8]));
+            dx[9]  = fmax(-3.0,  fmin(3.0,  dx[9]));
+            dx[10] = fmax(-0.05, fmin(0.05, dx[10]));
+        }
         x_trial_out[p*NX+0] = fminf(12.5f, fmaxf(0.10f,  x_cur[p*NX+0] + (float)dx[0]));
         x_trial_out[p*NX+1] = fminf(2.4f,  fmaxf(-3.2f,  x_cur[p*NX+1] + (float)dx[1]));
         x_trial_out[p*NX+2] = fminf(0.95f, fmaxf(0.003f, x_cur[p*NX+2] + (float)dx[2]));
@@ -411,9 +658,15 @@ __global__ void k_oe_propose_dualband(
         x_trial_out[p*NX+6] = fminf(0.95f, fmaxf(0.003f, x_cur[p*NX+6] + (float)dx[6]));
         x_trial_out[p*NX+7] = fminf(0.25f, fmaxf(-0.25f, x_cur[p*NX+7] + (float)dx[7]));
         if (sif_trial_out) {
-            sif_trial_out[p*3+0] = (fit_sif >= 1) ? fminf(12.0f, fmaxf(-4.0f, sif_b + (float)dx[8])) : 0.0f;
-            sif_trial_out[p*3+1] = (fit_sif >= 2) ? fminf(12.0f, fmaxf(-4.0f, sif_a + (float)dx[9])) : 0.0f;
-            sif_trial_out[p*3+2] = (fit_sif >= 1) ? fminf(0.15f, fmaxf(-0.15f, a2_b + (float)dx[10])) : 0.0f;
+            if (do_cuv) {
+                sif_trial_out[p*3+0] = fminf(0.35f,  fmaxf(0.01f,  ex0 + (float)dx[8]));
+                sif_trial_out[p*3+1] = fminf(0.995f, fmaxf(0.72f,  ex1 + (float)dx[9]));
+                sif_trial_out[p*3+2] = fminf(0.80f,  fmaxf(-0.80f, ex2 + (float)dx[10]));
+            } else {
+                sif_trial_out[p*3+0] = (fit_sif >= 1) ? fminf(12.0f, fmaxf(-4.0f, sif_b + (float)dx[8])) : 0.0f;
+                sif_trial_out[p*3+1] = (fit_sif >= 2) ? fminf(12.0f, fmaxf(-4.0f, sif_a + (float)dx[9])) : 0.0f;
+                sif_trial_out[p*3+2] = (fit_sif >= 1) ? fminf(0.15f, fmaxf(-0.15f, a2_b + (float)dx[10])) : 0.0f;
+            }
         }
     }
 }
@@ -431,10 +684,15 @@ __global__ void k_oe_accept_dualband(
     const float* __restrict__ cost_cur, float* __restrict__ chi2_out, float* __restrict__ gamma_arr, int* __restrict__ iter_cnt,
     int fit_sif = 0, float* __restrict__ K_sif_A_cur = nullptr, const float* __restrict__ K_sif_A_tr = nullptr,
     float* __restrict__ K_sif_B_cur = nullptr, const float* __restrict__ K_sif_B_tr = nullptr,
-    float* __restrict__ sif_cur = nullptr, const float* __restrict__ sif_trial = nullptr)
+    float* __restrict__ sif_cur = nullptr, const float* __restrict__ sif_trial = nullptr,
+    bool clear_uv = false, int uv_tr_stride = 1,
+    const float* __restrict__ y_uv = nullptr, const float* __restrict__ se_uv = nullptr,
+    float* __restrict__ FK_uv_cur = nullptr, const float* __restrict__ FK_uv_tr = nullptr,
+    const float* __restrict__ extra_prior = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
+    const bool do_cuv = clear_uv && (fit_sif == 0) && y_uv && se_uv && FK_uv_cur && FK_uv_tr && sif_cur && sif_trial && extra_prior;
 
     int nA = N_nom_A; const float* wA = wl_A;
     if (nat_wl_A && gpx_idx) { int gx = gpx_idx[p]; nA = nat_n_A[gx]; wA = nat_wl_A + (size_t)gx * N_nom_A; }
@@ -466,6 +724,16 @@ __global__ void k_oe_accept_dualband(
         float r = yb[k] - (FB[k] + (KSB ? (sif_b * KSB[k] + a2_b * KB2[k] * p2) : 0.0f) + dl_B * dF);
         loc += r * r / fmaxf(1e-12f, sb[k]); loc_n += 1.0f;
     }
+    if (do_cuv) {
+        const float *yuv = y_uv + (size_t)p * N_UV, *suv = se_uv + (size_t)p * N_UV;
+        const float *Fuv = FK_uv_tr + (size_t)(ai * uv_tr_stride) * N_UV;
+        for (int k = tid; k < N_UV; k += blockDim.x) {
+            if (suv[k] > 1e5f) continue;
+            float flr = 0.015f * fmaxf(yuv[k], 0.05f);
+            float r = yuv[k] - Fuv[k];
+            loc += r * r / fmaxf(1e-12f, suv[k] + flr * flr); loc_n += 1.0f;
+        }
+    }
 
     __shared__ float sm[128], sm_n[128]; __shared__ bool accepted;
     sm[tid] = loc; sm_n[tid] = loc_n; __syncthreads();
@@ -474,18 +742,26 @@ __global__ void k_oe_accept_dualband(
         double c2 = sm[0], pt = 0;
         float n_eff = fmaxf(1.0f, sm_n[0]);
         for (int i = 0; i < NX; ++i) { double dx = x_trial[p*NX+i] - x_prior[p*NX+i]; pt += inv_sa[i] * dx * dx; }
-        if (fit_sif >= 1) pt += (1.0 / 16.0) * (double)sif_b * (double)sif_b + (1.0 / (0.04 * 0.04)) * (double)a2_b * (double)a2_b;
-        if (fit_sif >= 2) pt += (1.0 / 16.0) * (double)sif_a * (double)sif_a;
+        if (do_cuv) {
+            double d0 = sif_trial[p*3+0] - extra_prior[p*3+0];
+            double d1 = sif_trial[p*3+1] - extra_prior[p*3+1];
+            double d2 = sif_trial[p*3+2] - extra_prior[p*3+2];
+            pt += (1.0 / (0.06 * 0.06)) * d0 * d0 + (1.0 / (0.06 * 0.06)) * d1 * d1 + (1.0 / (0.35 * 0.35)) * d2 * d2;
+        } else {
+            if (fit_sif >= 1) pt += (1.0 / 16.0) * (double)sif_b * (double)sif_b + (1.0 / (0.04 * 0.04)) * (double)a2_b * (double)a2_b;
+            if (fit_sif >= 2) pt += (1.0 / 16.0) * (double)sif_a * (double)sif_a;
+        }
         float ct = (float)(c2 + pt); iter_cnt[p] += 1; accepted = (ct < cost_cur[p]);
         if (accepted) {
             float dz = fabsf(x_trial[p*NX+0] - x_cur[p*NX+0]), da = fabsf(x_trial[p*NX+1] - x_cur[p*NX+1]);
             float d2 = fabsf(x_trial[p*NX+2] - x_cur[p*NX+2]), d6 = fabsf(x_trial[p*NX+6] - x_cur[p*NX+6]);
             float dsif = (fit_sif >= 1 && sif_cur && sif_trial) ? fabsf(sif_trial[p*3+0] - sif_cur[p*3+0]) : 0.0f;
+            float dcuv = do_cuv ? fmaxf(fabsf(sif_trial[p*3+0] - sif_cur[p*3+0]), fabsf(sif_trial[p*3+1] - sif_cur[p*3+1])) : 0.0f;
             for (int i = 0; i < NX; ++i) x_cur[p*NX+i] = x_trial[p*NX+i];
             if (sif_cur && sif_trial) { sif_cur[p*3+0] = sif_trial[p*3+0]; sif_cur[p*3+1] = sif_trial[p*3+1]; sif_cur[p*3+2] = sif_trial[p*3+2]; }
             chi2_out[p] = (float)(c2 / n_eff);
             gamma_arr[p] = fmaxf(1e-3f, gamma_arr[p] * 0.25f);
-            if (dz < 0.04f && da < 0.03f && d2 < 3e-3f && d6 < 3e-3f && dsif < 0.08f) active_flags[p] = 0;
+            if (dz < 0.04f && da < 0.03f && d2 < 3e-3f && d6 < 3e-3f && dsif < 0.08f && dcuv < 3e-3f) active_flags[p] = 0;
         } else {
             gamma_arr[p] = fminf(1e4f, gamma_arr[p] * 6.0f);
             if (gamma_arr[p] >= 2e2f) active_flags[p] = 0;
@@ -497,6 +773,10 @@ __global__ void k_oe_accept_dualband(
         for (int k = tid; k < trial_stride * N_nom_A; k += blockDim.x) FK_A_cur[dbA + k] = FK_A_tr[sbA + k];
         size_t dbB = (size_t)p * 5 * N_nom_B, sbB = (size_t)ai * trial_stride * N_nom_B;
         for (int k = tid; k < trial_stride * N_nom_B; k += blockDim.x) FK_B_cur[dbB + k] = FK_B_tr[sbB + k];
+        if (do_cuv) {
+            size_t dbU = (size_t)p * 6 * N_UV, sbU = (size_t)ai * uv_tr_stride * N_UV;
+            for (int k = tid; k < uv_tr_stride * N_UV; k += blockDim.x) FK_uv_cur[dbU + k] = FK_uv_tr[sbU + k];
+        }
         if (KSA && K_sif_A_cur) {
             for (int k = tid; k < N_nom_A; k += blockDim.x) K_sif_A_cur[(size_t)p * N_nom_A + k] = KSA[k];
         }
@@ -514,12 +794,15 @@ __global__ void k_oe_posterior_dualband(
     const float* __restrict__ nat_wl_B, const int* __restrict__ nat_n_B,
     const float* __restrict__ x_cur, const float* __restrict__ inv_sa,
     float* __restrict__ diag_out, float* __restrict__ cov4x4_out,
-    int fit_sif = 0, const float* __restrict__ K_sif_A = nullptr, const float* __restrict__ K_sif_B = nullptr)
+    int fit_sif = 0, const float* __restrict__ K_sif_A = nullptr, const float* __restrict__ K_sif_B = nullptr,
+    bool clear_uv = false, const float* __restrict__ y_uv = nullptr, const float* __restrict__ se_uv = nullptr,
+    const float* __restrict__ FK_uv = nullptr)
 {
     constexpr int NS = 11;
     constexpr int NTRI = (NS * (NS + 1)) / 2; // 66
     int p = blockIdx.x; if (p >= Pn) return;
     int tid = threadIdx.x;
+    const bool do_cuv = clear_uv && (fit_sif == 0) && y_uv && se_uv && FK_uv;
     int nA = N_nom_A; const float* wA = wl_A;
     if (nat_wl_A && gpx_idx) { int gx = gpx_idx[p]; nA = nat_n_A[gx]; wA = nat_wl_A + (size_t)gx * N_nom_A; }
     int nB = N_nom_B; const float* wB = wl_B;
@@ -547,8 +830,22 @@ __global__ void k_oe_posterior_dualband(
         float uc = (wB[k] - 689.15f) / 3.65f;
         float p2 = 0.5f * (3.0f * uc * uc - 1.0f);
         float dF = eval_dF_dl(FB, wB, k, nB);
-        float kv[NS] = {KB0[k], KB1[k], 0.0f, 0.0f, dF, 0.0f, KB2[k], KB3[k], KSB ? KSB[k] : 0.0f, 0.0f, KSB ? (KB2[k] * p2) : 0.0f};
+        float k10 = KSB ? (KB2[k] * p2) : (do_cuv ? (0.10097455f * KB1[k]) : 0.0f);
+        float kv[NS] = {KB0[k], KB1[k], 0.0f, 0.0f, dF, 0.0f, KB2[k], KB3[k], KSB ? KSB[k] : 0.0f, 0.0f, k10};
         int id = 0; for (int i = 0; i < NS; ++i) for (int j = i; j < NS; ++j) loc[id++] += w * kv[i] * kv[j];
+    }
+    if (do_cuv) {
+        const float *yuv = y_uv + (size_t)p * N_UV, *suv = se_uv + (size_t)p * N_UV;
+        const float *Kuz = FK_uv + (size_t)(p*6+1)*N_UV, *Kua = FK_uv + (size_t)(p*6+2)*N_UV;
+        const float *KuA = FK_uv + (size_t)(p*6+3)*N_UV, *Kus = FK_uv + (size_t)(p*6+4)*N_UV;
+        const float *Kul = FK_uv + (size_t)(p*6+5)*N_UV;
+        for (int k = tid; k < N_UV; k += blockDim.x) {
+            if (suv[k] > 1e5f) continue;
+            float flr = 0.015f * fmaxf(yuv[k], 0.05f);
+            float w = 1.0f / fmaxf(1e-12f, suv[k] + flr * flr);
+            float kv[NS] = {Kuz[k], Kua[k], 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, KuA[k], Kus[k], Kul[k]};
+            int id = 0; for (int i = 0; i < NS; ++i) for (int j = i; j < NS; ++j) loc[id++] += w * kv[i] * kv[j];
+        }
     }
     __shared__ float sm[128][NTRI];
     for (int c = 0; c < NTRI; ++c) sm[tid][c] = loc[c];
@@ -558,9 +855,15 @@ __global__ void k_oe_posterior_dualband(
         double A[NS][NS], Inv[NS][NS]; int id = 0;
         double inv_sa_all[NS];
         for (int i = 0; i < NX; ++i) inv_sa_all[i] = (double)inv_sa[i];
-        inv_sa_all[8]  = (fit_sif >= 1) ? (1.0 / 16.0)          : 1.0e12;
-        inv_sa_all[9]  = (fit_sif >= 2) ? (1.0 / 16.0)          : 1.0e12;
-        inv_sa_all[10] = (fit_sif >= 1) ? (1.0 / (0.04 * 0.04)) : 1.0e12;
+        if (do_cuv) {
+            inv_sa_all[8]  = 1.0 / (0.06 * 0.06);
+            inv_sa_all[9]  = 1.0 / (0.06 * 0.06);
+            inv_sa_all[10] = 1.0 / (0.35 * 0.35);
+        } else {
+            inv_sa_all[8]  = (fit_sif >= 1) ? (1.0 / 16.0)          : 1.0e12;
+            inv_sa_all[9]  = (fit_sif >= 2) ? (1.0 / 16.0)          : 1.0e12;
+            inv_sa_all[10] = (fit_sif >= 1) ? (1.0 / (0.04 * 0.04)) : 1.0e12;
+        }
         for (int i = 0; i < NS; ++i) {
             for (int j = i; j < NS; ++j) { A[i][j] = sm[0][id]; A[j][i] = sm[0][id]; ++id; }
             for (int j = 0; j < NS; ++j) Inv[i][j] = (i == j) ? 1.0 : 0.0;
@@ -593,8 +896,12 @@ __global__ void k_oe_posterior_dualband(
         diag_out[p*7+5] = (float)fmax(0.0, fmin(1.0, 1.0 - Inv[1][1] * inv_sa_all[1]));
         float dfs = 0.0f;
         for (int i : {0, 1, 2, 3, 6, 7}) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[i][i] * inv_sa_all[i]));
-        if (fit_sif >= 1) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[8][8] * inv_sa_all[8]));
-        if (fit_sif >= 2) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[9][9] * inv_sa_all[9]));
+        if (do_cuv) {
+            for (int i : {8, 9, 10}) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[i][i] * inv_sa_all[i]));
+        } else {
+            if (fit_sif >= 1) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[8][8] * inv_sa_all[8]));
+            if (fit_sif >= 2) dfs += (float)fmax(0.0, fmin(1.0, 1.0 - Inv[9][9] * inv_sa_all[9]));
+        }
         diag_out[p*7+6] = dfs;
         for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) cov4x4_out[p*16 + i*4 + j] = (float)Inv[i][j];
     }

@@ -24,6 +24,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 #include "met_profiles.hpp"
 
 struct StaticBundleHeader {
@@ -655,6 +656,375 @@ inline bool decompress_chunk_pipeline(
     }
     if (cur_len != spec.raw_uncomp_bytes) return false;
     if (cur != dst) memcpy(dst, cur, cur_len);
+    return true;
+}
+
+// Helper: read an arbitrary-rank float32 HDF5 dataset into a flat vector + dims
+inline bool read_nd_float(hid_t file, const char* path, std::vector<hsize_t>& dims_out, std::vector<float>& data_out) {
+    if (H5Lexists(file, path, H5P_DEFAULT) <= 0) return false;
+    hid_t ds = H5Dopen2(file, path, H5P_DEFAULT);
+    if (ds < 0) return false;
+    hid_t sp = H5Dget_space(ds);
+    int nd = H5Sget_simple_extent_ndims(sp);
+    if (nd <= 0 || nd > 6) { H5Sclose(sp); H5Dclose(ds); return false; }
+    dims_out.resize(nd);
+    H5Sget_simple_extent_dims(sp, dims_out.data(), nullptr);
+    size_t tot = 1;
+    for (int i = 0; i < nd; ++i) tot *= (size_t)dims_out[i];
+    data_out.resize(tot);
+    herr_t st = H5Dread(ds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, data_out.data());
+    H5Sclose(sp);
+    H5Dclose(ds);
+    return st >= 0;
+}
+
+// ============================================================================
+// Native C++ Multi-Threaded Band-3 UV Extractor (354, 367, 374, 380, 388 nm)
+// Replaces Python extract_uv_band3.py (~70s) with ~6-12s native H5Dread_chunk + zlib!
+// ============================================================================
+inline bool extract_uv5_from_l1b_cpp(
+    const std::string& l1b_b3_path,
+    const std::string& ir_uvn_path,
+    const std::string& l1b_b6_path,
+    int& uv_nscan_out,
+    int& uv_ngpx_out,
+    std::vector<float>& refl_out,
+    std::vector<float>& sig_out,
+    const std::string& uv_cache_out = "")
+{
+    constexpr int N_UV_CH = 5;
+    static constexpr float UV_WL_TARGETS[N_UV_CH] = {354.0f, 367.0f, 374.0f, 380.0f, 388.0f};
+    static constexpr float UV_HALF_WIN_NM = 0.45f;
+    static constexpr uint32_t UV5B_MAGIC = 0x42355655u;
+
+    auto t0 = std::chrono::steady_clock::now();
+
+    // 1. Read Band-3 on-orbit solar irradiance [n_gpx3, n_spec] & calibrated_wavelength
+    hid_t fir = H5Fopen(ir_uvn_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (fir < 0) { fprintf(stderr, "[UV-BD3-CPP] Failed to open IR_UVN: %s\n", ir_uvn_path.c_str()); return false; }
+    std::vector<hsize_t> d_e3, d_we3;
+    std::vector<float> e3_raw, we3_raw;
+    bool ok_ir = read_nd_float(fir, "/BAND3_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/irradiance", d_e3, e3_raw) &&
+                 read_nd_float(fir, "/BAND3_IRRADIANCE/STANDARD_MODE/INSTRUMENT/calibrated_wavelength", d_we3, we3_raw);
+    H5Fclose(fir);
+    if (!ok_ir || d_e3.size() < 2 || d_we3.size() < 2) {
+        fprintf(stderr, "[UV-BD3-CPP] Missing Band-3 irradiance datasets in %s\n", ir_uvn_path.c_str());
+        return false;
+    }
+    const int ir_ngpx = (int)d_e3[d_e3.size() - 2];
+    const int ir_nspec = (int)d_e3[d_e3.size() - 1];
+
+    // 2. Open Band-3 L1B with 64 MB chunk cache
+    hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
+    H5Pset_cache(fapl, 0, 521, 64 * 1024 * 1024, 0.75);
+    hid_t f3 = H5Fopen(l1b_b3_path.c_str(), H5F_ACC_RDONLY, fapl);
+    H5Pclose(fapl);
+    if (f3 < 0) { fprintf(stderr, "[UV-BD3-CPP] Failed to open Band-3 L1B: %s\n", l1b_b3_path.c_str()); return false; }
+
+    std::vector<hsize_t> d_w3, d_sza3;
+    std::vector<float> w3, sza3, lat3, lon3;
+    int n_scan = 0, n_gpx3 = 0, n_gpx3_lat = 0, n_scan_lat = 0;
+    bool ok3 = read_nd_float(f3, "/BAND3_RADIANCE/STANDARD_MODE/INSTRUMENT/nominal_wavelength", d_w3, w3) &&
+               read_2d_float_scaled(f3, "/BAND3_RADIANCE/STANDARD_MODE/GEODATA/solar_zenith_angle", n_scan, n_gpx3, sza3) &&
+               read_2d_float_scaled(f3, "/BAND3_RADIANCE/STANDARD_MODE/GEODATA/latitude", n_scan_lat, n_gpx3_lat, lat3) &&
+               read_2d_float_scaled(f3, "/BAND3_RADIANCE/STANDARD_MODE/GEODATA/longitude", n_scan_lat, n_gpx3_lat, lon3);
+    if (!ok3 || d_w3.size() < 2) {
+        fprintf(stderr, "[UV-BD3-CPP] Missing Band-3 geodata/wavelength in %s\n", l1b_b3_path.c_str());
+        H5Fclose(f3);
+        return false;
+    }
+    const int n_spec = (int)d_w3[d_w3.size() - 1];
+    float esd = 1.0f;
+    read_scalar_or_first_float(f3, "/BAND3_RADIANCE/STANDARD_MODE/GEODATA/earth_sun_distance", esd);
+    double dau2_d = (esd > 1e10f) ? ((double)esd / 1.495978707e11) * ((double)esd / 1.495978707e11)
+                  : ((esd > 0.9f && esd < 1.1f) ? ((double)esd * (double)esd) : 1.02899);
+    const float dau2 = (float)dau2_d;
+
+    // 3. Auto-detect Band-3 -> Band-6 across-track column offset (typically 450 -> 448, col_off = 2)
+    int col_off = (n_gpx3 >= 450) ? 2 : 0;
+    int n_gpx6  = std::min(448, n_gpx3 - col_off);
+    if (!l1b_b6_path.empty()) {
+        hid_t f6 = H5Fopen(l1b_b6_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (f6 >= 0) {
+            int ns6 = 0, ng6 = 0;
+            std::vector<float> lat6, lon6;
+            if (read_2d_float_scaled(f6, "/BAND6_RADIANCE/STANDARD_MODE/GEODATA/latitude", ns6, ng6, lat6) &&
+                read_2d_float_scaled(f6, "/BAND6_RADIANCE/STANDARD_MODE/GEODATA/longitude", ns6, ng6, lon6) &&
+                ng6 <= n_gpx3 && ns6 > 0)
+            {
+                n_gpx6 = ng6;
+                int sc_t = std::min(2200, std::min(n_scan, ns6) - 1);
+                double best_med = 1e30;
+                int best_o = 0;
+                std::vector<double> dists;
+                dists.reserve(n_gpx6);
+                for (int o = 0; o <= n_gpx3 - n_gpx6; ++o) {
+                    dists.clear();
+                    for (int g = 0; g < n_gpx6; ++g) {
+                        float la6 = lat6[(size_t)sc_t * n_gpx6 + g];
+                        float lo6 = lon6[(size_t)sc_t * n_gpx6 + g];
+                        float la3 = lat3[(size_t)sc_t * n_gpx3 + (g + o)];
+                        float lo3 = lon3[(size_t)sc_t * n_gpx3 + (g + o)];
+                        if (std::isfinite(la6) && fabsf(la6) <= 90.0f && std::isfinite(la3) && fabsf(la3) <= 90.0f) {
+                            dists.push_back(hypot((double)(la6 - la3), (double)(lo6 - lo3)));
+                        }
+                    }
+                    if (!dists.empty()) {
+                        std::nth_element(dists.begin(), dists.begin() + dists.size() / 2, dists.end());
+                        double med = dists[dists.size() / 2];
+                        if (med < best_med) { best_med = med; best_o = o; }
+                    }
+                }
+                col_off = best_o;
+            }
+            H5Fclose(f6);
+        }
+    }
+
+    // 4. Interpolate per-row solar irradiance e3 onto nominal_wavelength w3 & build +/-0.45 nm microwindows
+    std::vector<float> e3_sub((size_t)n_gpx6 * n_spec, 0.0f);
+    std::vector<int> ch_lo((size_t)n_gpx6 * N_UV_CH, 0);
+    std::vector<int> ch_hi((size_t)n_gpx6 * N_UV_CH, 0);
+    std::vector<float> wx_ok, ex_ok;
+    wx_ok.reserve(ir_nspec); ex_ok.reserve(ir_nspec);
+
+    for (int g6 = 0; g6 < n_gpx6; ++g6) {
+        int g3 = g6 + col_off;
+        int gir = std::min(ir_ngpx - 1, g3);
+        const float* wg = w3.data() + (size_t)g3 * n_spec;
+        const float* we = we3_raw.data() + (size_t)gir * ir_nspec;
+        const float* ee = e3_raw.data()  + (size_t)gir * ir_nspec;
+        wx_ok.clear(); ex_ok.clear();
+        for (int c = 0; c < ir_nspec; ++c) {
+            if (std::isfinite(we[c]) && std::isfinite(ee[c]) && ee[c] > 0.0f && ee[c] < 1e10f) {
+                wx_ok.push_back(we[c]);
+                ex_ok.push_back(ee[c]);
+            }
+        }
+        float* edst = e3_sub.data() + (size_t)g6 * n_spec;
+        if (wx_ok.size() >= 2) {
+            for (int c = 0; c < n_spec; ++c) {
+                float w = wg[c];
+                if (w <= wx_ok.front()) edst[c] = ex_ok.front();
+                else if (w >= wx_ok.back()) edst[c] = ex_ok.back();
+                else {
+                    auto it = std::lower_bound(wx_ok.begin(), wx_ok.end(), w);
+                    size_t i1 = (size_t)(it - wx_ok.begin());
+                    size_t i0 = (i1 > 0) ? (i1 - 1) : 0;
+                    float t = (w - wx_ok[i0]) / fmaxf(1e-7f, wx_ok[i1] - wx_ok[i0]);
+                    edst[c] = (1.0f - t) * ex_ok[i0] + t * ex_ok[i1];
+                }
+            }
+        }
+        for (int iw = 0; iw < N_UV_CH; ++iw) {
+            float wt = UV_WL_TARGETS[iw];
+            int lo = n_spec, hi = -1, best_c = 0;
+            float best_d = 1e30f;
+            for (int c = 0; c < n_spec; ++c) {
+                float w = wg[c];
+                float d = fabsf(w - wt);
+                if (d < best_d) { best_d = d; best_c = c; }
+                if (w >= wt - UV_HALF_WIN_NM && w <= wt + UV_HALF_WIN_NM) {
+                    if (c < lo) lo = c;
+                    if (c > hi) hi = c;
+                }
+            }
+            if (lo > hi) { lo = best_c; hi = best_c; }
+            ch_lo[(size_t)g6 * N_UV_CH + iw] = lo;
+            ch_hi[(size_t)g6 * N_UV_CH + iw] = hi + 1;
+        }
+    }
+
+    // 5. Open Band-3 radiance/noise/quality datasets & stream sunlit chunks across 8 threads
+    hid_t d_rad = H5Dopen2(f3, "/BAND3_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", H5P_DEFAULT);
+    hid_t d_ndb = H5Dopen2(f3, "/BAND3_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance_noise", H5P_DEFAULT);
+    hid_t d_ql  = H5Dopen2(f3, "/BAND3_RADIANCE/STANDARD_MODE/OBSERVATIONS/quality_level", H5P_DEFAULT);
+    if (d_rad < 0 || d_ndb < 0 || d_ql < 0) {
+        fprintf(stderr, "[UV-BD3-CPP] Missing Band-3 OBSERVATIONS datasets\n");
+        if (d_rad >= 0) H5Dclose(d_rad);
+        if (d_ndb >= 0) H5Dclose(d_ndb);
+        if (d_ql  >= 0) H5Dclose(d_ql);
+        H5Fclose(f3);
+        return false;
+    }
+
+    FastChunkSpec spc_rad = inspect_fast_chunk(d_rad, n_gpx3, n_spec, 4, H5T_FLOAT);
+    FastChunkSpec spc_ndb = inspect_fast_chunk(d_ndb, n_gpx3, n_spec, 1, H5T_INTEGER);
+    FastChunkSpec spc_ql  = inspect_fast_chunk(d_ql,  n_gpx3, n_spec, 1, H5T_INTEGER);
+    bool use_fast = spc_rad.ok && spc_ndb.ok && spc_ql.ok && (getenv("DISABLE_FAST_CHUNK") == nullptr);
+
+    uv_nscan_out = n_scan;
+    uv_ngpx_out  = n_gpx6;
+    size_t uv_tot = (size_t)n_scan * n_gpx6 * N_UV_CH;
+    refl_out.assign(uv_tot, NAN);
+    sig_out.assign(uv_tot, 1.0f);
+
+    // Collect sunlit scanlines (any across-track pixel with SZA < 80 deg)
+    std::vector<int> sunlit_scans;
+    sunlit_scans.reserve(n_scan);
+    for (int sc = 0; sc < n_scan; ++sc) {
+        const float* sz_row = sza3.data() + (size_t)sc * n_gpx3 + col_off;
+        for (int g = 0; g < n_gpx6; ++g) {
+            if (std::isfinite(sz_row[g]) && sz_row[g] >= 0.0f && sz_row[g] < 80.0f) {
+                sunlit_scans.push_back(sc);
+                break;
+            }
+        }
+    }
+
+    // Precompute pow(10, ndb * 0.1) table for all int8 values [-128..127] (eliminates millions of powf calls!)
+    float inv_snr_lut[256];
+    for (int i = 0; i < 256; ++i) {
+        int ndb_v = (int)(int8_t)i;
+        float snr = (ndb_v > -127) ? fmaxf(1.0f, powf(10.0f, (float)ndb_v * 0.1f)) : 1.0f;
+        inv_snr_lut[i] = 1.0f / snr;
+    }
+
+    auto reduce_scanline = [&](int sc, const float* rad_full, const int8_t* ndb_full, const uint8_t* ql_full) {
+        const float* sz_row = sza3.data() + (size_t)sc * n_gpx3 + col_off;
+        float* dst_r = refl_out.data() + (size_t)sc * n_gpx6 * N_UV_CH;
+        float* dst_s = sig_out.data()  + (size_t)sc * n_gpx6 * N_UV_CH;
+        for (int g6 = 0; g6 < n_gpx6; ++g6) {
+            float sz = sz_row[g6];
+            if (!(std::isfinite(sz) && sz >= 0.0f && sz < 80.0f)) continue;
+            float mu0 = fmaxf(0.05f, cosf(sz * 0.017453292519943295f));
+            float scale = (3.14159265358979323846f * dau2) / mu0;
+            size_t rbase = (size_t)(g6 + col_off) * n_spec;
+            size_t ebase = (size_t)g6 * n_spec;
+            const float*   rr = rad_full + rbase;
+            const int8_t*  rn = ndb_full + rbase;
+            const uint8_t* rq = ql_full  + rbase;
+            const float*   re = e3_sub.data() + ebase;
+            for (int iw = 0; iw < N_UV_CH; ++iw) {
+                int c0 = ch_lo[(size_t)g6 * N_UV_CH + iw];
+                int c1 = ch_hi[(size_t)g6 * N_UV_CH + iw];
+                float sum_r = 0.0f, sum_s2 = 0.0f;
+                int cnt = 0;
+                for (int c = c0; c < c1; ++c) {
+                    float rad = rr[c], e0 = re[c];
+                    int8_t ndb = rn[c];
+                    uint8_t ql = rq[c];
+                    if (rad > 0.0f && rad < 1e20f && ndb > -127 && ql >= 50 && e0 > 0.0f) {
+                        float r_ch = rad * (scale / e0);
+                        float s_ch = r_ch * inv_snr_lut[(uint8_t)ndb];
+                        sum_r  += r_ch;
+                        sum_s2 += s_ch * s_ch;
+                        ++cnt;
+                    }
+                }
+                if (cnt >= 1) {
+                    float rm = sum_r / (float)cnt;
+                    float sm = sqrtf(sum_s2) / (float)cnt;
+                    sm = hypotf(sm, 0.01f * fmaxf(rm, 0.05f));
+                    dst_r[(size_t)g6 * N_UV_CH + iw] = rm;
+                    dst_s[(size_t)g6 * N_UV_CH + iw] = sm;
+                }
+            }
+        }
+    };
+
+    const int n_zthreads = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
+    constexpr int BATCH_UV = 64;
+    struct UvJob {
+        int sc = -1;
+        bool ok = false;
+        uint32_t fm_r = 0, fm_n = 0, fm_q = 0;
+        std::vector<uint8_t> zr, zn, zq;
+    };
+
+    if (use_fast) {
+        std::vector<UvJob> jobs(BATCH_UV);
+        for (size_t b0 = 0; b0 < sunlit_scans.size(); b0 += BATCH_UV) {
+            int cnt = (int)std::min<size_t>(BATCH_UV, sunlit_scans.size() - b0);
+            for (int k = 0; k < cnt; ++k) {
+                int sc = sunlit_scans[b0 + k];
+                UvJob& jb = jobs[k];
+                jb.sc = sc; jb.ok = false;
+                hsize_t off[4] = {0, (hsize_t)sc, 0, 0};
+                hsize_t sr = 0, sn = 0, sq = 0;
+                if (H5Dget_chunk_storage_size(d_rad, off, &sr) >= 0 && sr > 0 &&
+                    H5Dget_chunk_storage_size(d_ndb, off, &sn) >= 0 && sn > 0 &&
+                    H5Dget_chunk_storage_size(d_ql,  off, &sq) >= 0 && sq > 0)
+                {
+                    jb.zr.resize((size_t)sr); jb.zn.resize((size_t)sn); jb.zq.resize((size_t)sq);
+                    if (H5Dread_chunk(d_rad, H5P_DEFAULT, off, &jb.fm_r, jb.zr.data()) >= 0 &&
+                        H5Dread_chunk(d_ndb, H5P_DEFAULT, off, &jb.fm_n, jb.zn.data()) >= 0 &&
+                        H5Dread_chunk(d_ql,  H5P_DEFAULT, off, &jb.fm_q, jb.zq.data()) >= 0)
+                    {
+                        jb.ok = true;
+                    }
+                }
+            }
+            int nt = std::min(n_zthreads, cnt);
+            std::vector<std::thread> workers;
+            workers.reserve(nt);
+            for (int t = 0; t < nt; ++t) {
+                workers.emplace_back([&, t, nt, cnt]() {
+                    std::vector<uint8_t> raw_r(spc_rad.raw_uncomp_bytes);
+                    std::vector<uint8_t> raw_n(spc_ndb.raw_uncomp_bytes);
+                    std::vector<uint8_t> raw_q(spc_ql.raw_uncomp_bytes);
+                    std::vector<uint8_t> scratch;
+                    for (int k = t; k < cnt; k += nt) {
+                        UvJob& jb = jobs[k];
+                        if (!jb.ok) continue;
+                        bool ok_r = decompress_chunk_pipeline(spc_rad, jb.fm_r, jb.zr.data(), jb.zr.size(), raw_r.data(), scratch);
+                        bool ok_n = decompress_chunk_pipeline(spc_ndb, jb.fm_n, jb.zn.data(), jb.zn.size(), raw_n.data(), scratch);
+                        bool ok_q = decompress_chunk_pipeline(spc_ql,  jb.fm_q, jb.zq.data(), jb.zq.size(), raw_q.data(), scratch);
+                        if (!ok_r || !ok_n || !ok_q) { jb.ok = false; continue; }
+                        reduce_scanline(jb.sc,
+                                        reinterpret_cast<const float*>(raw_r.data()),
+                                        reinterpret_cast<const int8_t*>(raw_n.data()),
+                                        raw_q.data());
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+        }
+    } else {
+        // Fallback sequential hyperslab reader for non-standard chunking
+        hid_t sp_r = H5Dget_space(d_rad), sp_n = H5Dget_space(d_ndb), sp_q = H5Dget_space(d_ql);
+        hsize_t md[2] = {(hsize_t)n_gpx3, (hsize_t)n_spec};
+        hid_t msp = H5Screate_simple(2, md, nullptr);
+        std::vector<float>   buf_r((size_t)n_gpx3 * n_spec);
+        std::vector<int8_t>  buf_n((size_t)n_gpx3 * n_spec);
+        std::vector<uint8_t> buf_q((size_t)n_gpx3 * n_spec);
+        for (int sc : sunlit_scans) {
+            hsize_t st[4] = {0, (hsize_t)sc, 0, 0};
+            hsize_t ct[4] = {1, 1, (hsize_t)n_gpx3, (hsize_t)n_spec};
+            H5Sselect_hyperslab(sp_r, H5S_SELECT_SET, st, nullptr, ct, nullptr);
+            H5Sselect_hyperslab(sp_n, H5S_SELECT_SET, st, nullptr, ct, nullptr);
+            H5Sselect_hyperslab(sp_q, H5S_SELECT_SET, st, nullptr, ct, nullptr);
+            H5Dread(d_rad, H5T_NATIVE_FLOAT, msp, sp_r, H5P_DEFAULT, buf_r.data());
+            H5Dread(d_ndb, H5T_NATIVE_INT8,  msp, sp_n, H5P_DEFAULT, buf_n.data());
+            H5Dread(d_ql,  H5T_NATIVE_UINT8, msp, sp_q, H5P_DEFAULT, buf_q.data());
+            reduce_scanline(sc, buf_r.data(), buf_n.data(), buf_q.data());
+        }
+        H5Sclose(msp); H5Sclose(sp_r); H5Sclose(sp_n); H5Sclose(sp_q);
+    }
+
+    H5Dclose(d_rad); H5Dclose(d_ndb); H5Dclose(d_ql); H5Fclose(f3);
+
+    size_t n_valid = 0;
+    for (size_t k = 0; k < (size_t)n_scan * n_gpx6; ++k) {
+        if (std::isfinite(refl_out[k * N_UV_CH + 0]) && std::isfinite(refl_out[k * N_UV_CH + 4])) ++n_valid;
+    }
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("[UV-BD3-CPP] Native %dT C++ extracted %zu sunlit UV pixels (%dx%d, col_off=%d, dau2=%.5f, fast=%d) in %.2fs!\n",
+           n_zthreads, n_valid, n_scan, n_gpx6, col_off, dau2, use_fast ? 1 : 0, sec);
+
+    if (!uv_cache_out.empty()) {
+        FILE* fo = fopen(uv_cache_out.c_str(), "wb");
+        if (fo) {
+            uint32_t hdr[5] = {UV5B_MAGIC, 1u, (uint32_t)n_scan, (uint32_t)n_gpx6, (uint32_t)N_UV_CH};
+            fwrite(hdr, 4, 5, fo);
+            fwrite(UV_WL_TARGETS, 4, N_UV_CH, fo);
+            fwrite(refl_out.data(), 4, uv_tot, fo);
+            fwrite(sig_out.data(),  4, uv_tot, fo);
+            fclose(fo);
+            printf("[UV-BD3-CPP] Cached UV5B binary to %s (%.1f MB)\n",
+                   uv_cache_out.c_str(), (double)(20 + 20 + uv_tot * 8) / 1e6);
+        }
+    }
     return true;
 }
 

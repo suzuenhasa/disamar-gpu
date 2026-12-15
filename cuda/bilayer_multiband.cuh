@@ -18,11 +18,7 @@
 //   x[7] = ln(COD)               [shared; liquid clouds spectrally grey]
 // ============================================================================
 
-static constexpr int N_UV = 5;
-__constant__ float c_uv_wl[N_UV]        = {354.0f, 367.0f, 374.0f, 380.0f, 388.0f};
-// Exact Bodhaine (1999) Rayleigh cross-section ratios vs o2a_static_bundle wl_hr[0]=757.2406 nm
-__constant__ float c_uv_ray_ratio[N_UV] = {22.67018f, 19.47940f, 17.99553f, 16.83564f, 15.43194f};
-__constant__ float c_uv_ray_beta2[N_UV] = {0.477378f, 0.477605f, 0.477714f, 0.477802f, 0.477911f};
+// UV constants (N_UV, c_uv_wl, c_uv_ray_ratio, c_uv_ray_beta2) are defined in disamar_swath_gpu.cu before dualband_o2ab.cuh.
 
 __global__ void k_pack_bl_b6(
     int n_act, const int* __restrict__ act_list,
@@ -50,10 +46,12 @@ __global__ void k_pack_bl_b5(
     int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if (ai >= n_act) return;
     int p = act_list[ai];
+    int aer_sp = get_px_species(p);
+    float shift = (aer_sp >= 0) ? (get_px_angstrom(aer_sp, 1.5f) * logf(760.0f / 687.0f)) : ln_aod_b5_shift;
     float a0_a = x_joint[p*NX+2];
     float a0_b_surf = (a0_a > 0.18f) ? 0.055f : fminf(0.25f, fmaxf(0.02f, 0.85f * a0_a));
     x_b5_out[p*NX+0] = x_joint[p*NX+0];
-    x_b5_out[p*NX+1] = x_joint[p*NX+1] + ln_aod_b5_shift;
+    x_b5_out[p*NX+1] = x_joint[p*NX+1] + shift;
     x_b5_out[p*NX+2] = has_uv ? (fit_cf ? a0_b_surf : a0_a) : x_joint[p*NX+3];
     x_b5_out[p*NX+3] = 0.0f;
     x_b5_out[p*NX+4] = 0.0f;
@@ -88,10 +86,12 @@ __global__ void k_pack_bl_clr_b5(
     int ai = blockIdx.x * blockDim.x + threadIdx.x;
     if (ai >= n_act) return;
     int p = act_list[ai];
+    int aer_sp = get_px_species(p);
+    float shift = (aer_sp >= 0) ? (get_px_angstrom(aer_sp, 1.5f) * logf(760.0f / 687.0f)) : ln_aod_b5_shift;
     float a0_a = x_joint[p*NX+2];
     float a0_b_surf = (a0_a > 0.18f) ? 0.055f : fminf(0.25f, fmaxf(0.02f, 0.85f * a0_a));
     x_clr_out[p*NX+0] = x_joint[p*NX+0];
-    x_clr_out[p*NX+1] = x_joint[p*NX+1] + ln_aod_b5_shift;
+    x_clr_out[p*NX+1] = x_joint[p*NX+1] + shift;
     x_clr_out[p*NX+2] = has_uv ? a0_b_surf : x_joint[p*NX+3];
     x_clr_out[p*NX+3] = 0.0f;
     x_clr_out[p*NX+4] = 0.0f;
@@ -160,11 +160,14 @@ __global__ void k_uv5_bilayer_rt(
     int p = act_list[ai];
     int tid = threadIdx.x;
 
+    const int aer_sp = get_px_species(p);
     const float wl    = c_uv_wl[iw];
     const float rrat  = c_uv_ray_ratio[iw];
     const float beta2 = c_uv_ray_beta2[iw];
-    const float aod_scale = powf(760.0f / wl, uv_alpha);
-    const float abs_scale = powf(388.0f / wl, uv_aae);
+    const float alpha_px = get_px_angstrom(aer_sp, uv_alpha);
+    const float aae_px   = get_px_aae(aer_sp, uv_aae);
+    const float aod_scale = powf(760.0f / wl, alpha_px);
+    const float abs_scale = powf(388.0f / wl, aae_px);
 
     const float za0 = state_x[p*NX+0];
     const float la0_v = state_x[p*NX+1];
@@ -177,16 +180,17 @@ __global__ void k_uv5_bilayer_rt(
     const float raa_rad = raa_deg[p] * DEG2RAD;
     const float cosT = -muv*mu0 - sqrtf(fmaxf(0.0f,1.0f-muv*muv))*sqrtf(fmaxf(0.0f,1.0f-mu0*mu0))*cosf(raa_rad);
     const float P_ray = 1.0f + beta2 * (1.5f*cosT*cosT - 0.5f);
-    const float dhg_a = 1.0f + AER_G*AER_G - 2.0f*AER_G*cosT, P_hg_a = (1.0f - AER_G*AER_G)/(dhg_a*sqrtf(dhg_a));
+    const float P_hg_a = eval_aer_phase(cosT, aer_sp);
     const float dhg_c = 1.0f + CLD_G*CLD_G - 2.0f*CLD_G*cosT, P_hg_c = (1.0f - CLD_G*CLD_G)/(dhg_c*sqrtf(dhg_c));
-    float Pp = 1.0f, Pc = cosT, shg_a = 1.0f + 3.0f*AER_G*cosT, shg_c = 1.0f + 3.0f*CLD_G*cosT, sone = 1.0f + 3.0f*cosT;
+    float Pp = 1.0f, Pc = cosT, shg_a = 1.0f + 3.0f*get_aer_chi(1, aer_sp)*cosT, shg_c = 1.0f + 3.0f*CLD_G*cosT, sone = 1.0f + 3.0f*cosT;
     for (int l = 2; l < M_MODES; ++l) {
         float Pn_l = ((2*l - 1)*cosT*Pc - (l - 1)*Pp) / (float)l;
-        shg_a = fmaf((float)(2*l+1)*c_hg_chi[l],  Pn_l, shg_a);
+        shg_a = fmaf((float)(2*l+1)*get_aer_chi(l, aer_sp),  Pn_l, shg_a);
         shg_c = fmaf((float)(2*l+1)*c_cld_chi[l], Pn_l, shg_c);
         sone  = fmaf((float)(2*l+1),              Pn_l, sone);
         Pp = Pc; Pc = Pn_l;
     }
+    const float g_aL = get_aer_chi(M_MODES, aer_sp);
     const float inv_m = 1.0f/muv + 1.0f/mu0, pref = 0.25f/(muv + mu0);
 
     // Load exact per-pixel hydrostatic Rayleigh optical depths scaled to UV wavelength wl
@@ -249,7 +253,7 @@ __global__ void k_uv5_bilayer_rt(
                 if (ts <= 1e-9f) return;
                 build_layer_rt<NG, M_MODES, DO_DELTAM>(
                     m, ts, ss, af, beta2, thresh_low, u_px, dmup+p*N2, dmum+p*N2, dmus+p*N2,
-                    pb_m, mb_m, LR, LT, EL, D, Q, AB, U, Rn, Tn, -1, nullptr, cf);
+                    pb_m, mb_m, LR, LT, EL, D, Q, AB, U, Rn, Tn, -1, nullptr, cf, aer_sp);
                 if (tid < N) EL[tid] = expf(-fminf(80.0f, ts * ((tid == NG+1) ? ch_l : (1.0f/u_px[tid]))));
                 __syncthreads();
                 // Stack slab (LR, LT, EL) ABOVE existing bottom stack (Rt, Rb, Td, Tu, Ea)
@@ -271,7 +275,7 @@ __global__ void k_uv5_bilayer_rt(
                 } else {
                     float ta = aod_uv * s_wa[l], tc = cod_uv * s_wc[l], tr = s_tr[l];
                     float ts, ss, af, cf;
-                    layer_dm_bilayer<M_MODES, DO_DELTAM>(0.0f, tr, ta, tc, ssa_uv, ts, ss, af, cf);
+                    layer_dm_bilayer<M_MODES, DO_DELTAM>(0.0f, tr, ta, tc, ssa_uv, ts, ss, af, cf, aer_sp);
                     stack_slab(ts, ss, af, cf, s_ch[l]);
                     ++l;
                 }
@@ -299,7 +303,7 @@ __global__ void k_uv5_bilayer_rt(
                     float ssa = (ttot > 1e-30f) ? (tsca / ttot) : 0.0f;
                     float af  = (tsca > 1e-30f) ? (ta * ssa_uv / tsca) : 0.0f;
                     float cf  = (tsca > 1e-30f) ? (tc * CLD_SSA / tsca) : 0.0f;
-                    float f = af * c_hg_chi[M_MODES] + cf * c_cld_chi[M_MODES];
+                    float f = af * g_aL + cf * c_cld_chi[M_MODES];
                     float sc = fmaxf(1e-6f, 1.0f - ssa * f);
                     float ts = sc * ttot, ss = ((1.0f - f) * ssa) / sc;
                     float Pex = (1.0f - af - cf)*P_ray + af*P_hg_a + cf*P_hg_c;
