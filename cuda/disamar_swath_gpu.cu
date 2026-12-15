@@ -36,6 +36,8 @@
 #include "netcdf4_writer.hpp"
 #ifdef HAVE_HDF5
 #include "s5p_cloud_context.hpp"
+#include "s5p_surfmap_gpu.cuh"
+#include "s5p_band4_swir.hpp"
 #endif
 
 #define CUDA_CHECK(x) do { \
@@ -1954,7 +1956,8 @@ __global__ void k_extract_f_nom_cal(
     const float* __restrict__ FK_nom, const float* __restrict__ state_x,
     const float* __restrict__ wl_nom, const float* __restrict__ r_ring,
     float* __restrict__ F_out,
-    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr)
+    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr,
+    const float* __restrict__ alb_isa_px = nullptr)
 {
     int idx = blockIdx.x*blockDim.x + threadIdx.x; if (idx >= P*N_nom) return;
     int p = idx/N_nom, k = idx%N_nom;
@@ -1978,7 +1981,7 @@ __global__ void k_oe_propose_compact(
     const float* __restrict__ x_cur, const float* __restrict__ x_prior, const float* __restrict__ inv_sa, const float* __restrict__ gamma_arr,
     float* __restrict__ cost_cur_out, float* __restrict__ chi2_cur_out, float* __restrict__ x_trial_out,
     const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr,
-    bool bilayer_mode = false)
+    bool bilayer_mode = false, const float* __restrict__ alb_isa_px = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
@@ -2028,7 +2031,8 @@ __global__ void k_oe_propose_compact(
         bool is_ocn = (!bilayer_mode && x_prior[p*NX+2] < 0.040f && inv_sa[2] < 2000.0f);
         for(int i=0;i<NX;++i){
             double dx = x_cur[p*NX+i] - x_prior[p*NX+i];
-            double isa = (is_ocn && i == 2) ? (1.0 / (0.018 * 0.018)) : (double)inv_sa[i];
+            double isa = (i == 2 && !bilayer_mode && alb_isa_px) ? (double)alb_isa_px[p] : (double)inv_sa[i];
+            if (is_ocn && i == 2 && isa < 2000.0) isa = 1.0 / (0.018 * 0.018);
             pc += isa*dx*dx; g[i] -= isa*dx;
             H[i][i] += isa + gam*fmax(isa, H[i][i]);
         }
@@ -2095,7 +2099,7 @@ __global__ void k_oe_accept_compact(
     const float* __restrict__ x_prior, const float* __restrict__ inv_sa,
     const float* __restrict__ cost_cur, float* __restrict__ chi2_out, float* __restrict__ gamma_arr, int* __restrict__ iter_cnt,
     const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr,
-    bool bilayer_mode = false)
+    bool bilayer_mode = false, const float* __restrict__ alb_isa_px = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
@@ -2121,7 +2125,8 @@ __global__ void k_oe_accept_compact(
         float n_eff = fmaxf(1.0f, sm_n[0]);
         bool is_ocn = (!bilayer_mode && x_prior[p*NX+2] < 0.040f && inv_sa[2] < 2000.0f);
         for(int i=0;i<NX;++i){
-            double isa = (is_ocn && i == 2) ? (1.0 / (0.018 * 0.018)) : (double)inv_sa[i];
+            double isa = (i == 2 && !bilayer_mode && alb_isa_px) ? (double)alb_isa_px[p] : (double)inv_sa[i];
+            if (is_ocn && i == 2 && isa < 2000.0) isa = 1.0 / (0.018 * 0.018);
             double dx=x_trial[p*NX+i]-x_prior[p*NX+i]; pt+=isa*dx*dx;
         }
         float ct=(float)(c2+pt); iter_cnt[p]+=1; accepted=(ct<cost_cur[p]);
@@ -2154,7 +2159,8 @@ __global__ void k_oe_posterior_diagnostics(
     const float* __restrict__ x_cur, const float* __restrict__ inv_sa,
     float* __restrict__ diag_out,   // [Pn * 7]: sig_alh, sig_aod, sig_A0, sig_A1, ak_alh, ak_aod, dfs
     float* __restrict__ cov4x4_out, // [Pn * 16]: upper-left 4x4 posterior covariance
-    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr)
+    const int* __restrict__ gpx_idx = nullptr, const float* __restrict__ nat_wl_row = nullptr, const int* __restrict__ nat_n = nullptr,
+    const float* __restrict__ alb_isa_px = nullptr)
 {
     int p = blockIdx.x; if (p >= Pn) return;
     int tid = threadIdx.x;
@@ -2202,7 +2208,7 @@ __global__ void k_oe_posterior_diagnostics(
                 A[i][j] = sm[0][id]; A[j][i] = sm[0][id]; ++id;
             }
             for (int j = 0; j < NX; ++j) Inv[i][j] = (i == j) ? 1.0 : 0.0;
-            A[i][i] += (double)inv_sa[i];
+            A[i][i] += (i == 2 && alb_isa_px) ? (double)alb_isa_px[p] : (double)inv_sa[i];
         }
         // Full Gauss-Jordan inversion of 8x8 posterior precision matrix H = K^T S_e^-1 K + S_a^-1
         for (int k = 0; k < NX; ++k) {
@@ -2693,6 +2699,73 @@ __global__ void k_apply_fullspec_priors(
     }
 }
 
+// Pure-FP32 GPU kernel (0 FP64 ops):
+//   1. Band-4 477 nm O2-O2 (O4) P^2 pressure-shielding height basin & soft prior
+//      (Completely immune to humidity/dry-air bias; breaks the 2 km low-troposphere trap
+//       when elevated 4-6 km wildfire plumes shield O4 over Dark Ocean & Bright Forest!)
+//   2. Ocean-only Band-7 2.3 um SWIR + Band-4 blue iron-oxide species refinement
+__global__ void k_apply_bd4_swir_priors(
+    int Pn, bool auto_phase, bool bilayer_mode,
+    const float* __restrict__ bd4_feat, // [Pn * 4]: r440, r492, blue_ratio, tau_o4_477 (optional)
+    const float* __restrict__ bd7_feat, // [Pn * 2]: r2313, tau_co_2328 (optional)
+    const float* __restrict__ z_surf,
+    float* __restrict__ x_init,
+    float* __restrict__ x_prior,
+    uint8_t* __restrict__ aer_sp_out)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= Pn || bilayer_mode) return;
+
+    float a758 = x_prior[p * NX + 2];
+    bool is_ocean = (z_surf[p] >= -0.002f && z_surf[p] <= 0.005f && a758 < 0.08f);
+
+    // 1. Band-4 477 nm O2-O2 (O4) P^2 elevated-plume height probe (r = -0.43 Ocean, -0.60 Bright Land!)
+    if (bd4_feat) {
+        float r440   = bd4_feat[p * 4 + 0];
+        float tau_o4 = bd4_feat[p * 4 + 3];
+        if (isfinite(r440) && isfinite(tau_o4) && r440 > 0.01f && r440 < 0.80f && tau_o4 > 0.0005f && tau_o4 < 0.025f) {
+            float zs = fmaxf(0.0f, z_surf[p]);
+            // Surface-albedo & P^2-adjusted clear-sky O4 reference (dark ocean ~0.0060, bright Sahara ~0.0076)
+            float tau_ref = (0.0058f + 0.0095f * fminf(0.30f, fmaxf(0.0f, r440 - 0.05f))) * __expf(-0.25f * zs);
+            float s_o4 = tau_o4 / fmaxf(0.0020f, tau_ref);
+            // Fire ONLY when O4 is strongly shielded (s_o4 < 0.72 over land, < 0.68 over ocean -> genuine elevated 3.5-6 km plume!)
+            float thr_o4 = is_ocean ? 0.68f : 0.72f;
+            if (s_o4 < thr_o4) {
+                float z_o4 = zs + fminf(6.2f, fmaxf(2.4f, 1.8f + 9.0f * (0.90f - s_o4)));
+                if (z_o4 > x_init[p * NX + 0]) x_init[p * NX + 0] = z_o4;
+                // Only gently guide x_prior[0] when O4 shielding is extreme (s_o4 < 0.62 -> unmistakable 4-6 km lofted plume!)
+                if (s_o4 < 0.62f) {
+                    x_prior[p * NX + 0] = 0.60f * x_prior[p * NX + 0] + 0.40f * z_o4;
+                }
+            }
+        }
+    }
+
+    // 2. Ocean-only SWIR 2.3um + Blue iron-oxide species refinement (zero land-surface confusion!)
+    if (!auto_phase || !aer_sp_out || !is_ocean) return;
+    float dust_score = 0.0f;
+    bool has_sig = false;
+    if (bd7_feat) {
+        float r2313 = bd7_feat[p * 2 + 0];
+        if (isfinite(r2313) && r2313 > 0.0f && r2313 < 0.5f) {
+            // Fine smoke is transparent at 2.3um (med 0.024); coarse dust scatters strongly (med 0.062)!
+            dust_score += (r2313 - 0.038f) * 28.0f;
+            has_sig = true;
+        }
+    }
+    if (bd4_feat) {
+        float blue_ratio = bd4_feat[p * 4 + 2];
+        if (isfinite(blue_ratio) && blue_ratio > -0.6f && blue_ratio < 0.8f) {
+            dust_score += (blue_ratio + 0.14f) * 3.5f;
+            has_sig = true;
+        }
+    }
+    if (has_sig) {
+        if (dust_score > 0.55f)       aer_sp_out[p] = 0; // spheroid_dust
+        else if (dust_score < -0.55f) aer_sp_out[p] = 1; // mie_smoke
+    }
+}
+
 template<int NG, int M_MODES, int M_SUM, int M_JAC, int N_ANC, bool DO_DELTAM, bool USE_VEC3 = false>
 void run_orbit_hdf5_engine(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
@@ -2701,6 +2774,7 @@ void run_orbit_hdf5_engine(
     const std::string& l1b_b3_path, const std::string& ir_uvn_path, const std::string& uv_cache_out,
     const std::string& uv_bin_path, float uv_ssa_prior, float uv_aae, bool fit_uv_ssa, bool fit_cf_req, float uv_surf_alb,
     bool clear_uv_req, bool auto_phase, bool cloud_ctx_req, bool full_spec_req,
+    const std::string& surf_map_path, const std::string& l1b_b4_path, const std::string& l1b_b7_path, const std::string& ir_sir_path,
     float aai_min, float uv_ler_max,
     const std::string& nc_out_path,
     FILE* fout, bool do_retrieve, int max_iter, int P_TILE, bool write_spectra,
@@ -2907,6 +2981,20 @@ void run_orbit_hdf5_engine(
             !uv_refl_grid.empty() ? uv_refl_grid.data() : nullptr, uv_nscan, uv_ngpx);
     }
 
+    s5p_surf::SurfMapHost surf_map;
+    if (!surf_map_path.empty() && !USE_VEC3 && !bilayer_mode) {
+        s5p_surf::load_surfmap(surf_map_path, surf_map);
+    }
+
+    s5p_b47::Band4Grid bd4_grid;
+    if (!l1b_b4_path.empty() && !ir_uvn_path.empty() && !USE_VEC3) {
+        s5p_b47::extract_band4_o4(l1b_b4_path, ir_uvn_path, l1b_path, bd4_grid);
+    }
+    s5p_b47::Band7Grid bd7_grid;
+    if (!l1b_b7_path.empty() && !ir_sir_path.empty() && !USE_VEC3) {
+        s5p_b47::extract_band7_swir(l1b_b7_path, ir_sir_path, l1b_path, bd7_grid);
+    }
+
     auto t_idx0 = std::chrono::steady_clock::now();
     s5p_h5::OrbitIndex oidx = s5p_h5::index_s5p_orbit(
         l1b_path, l2_path, cloud_path, met_grid, wl_nom.front(), wl_nom.back(), qa_min, max_pixels, cloud_refl_max, bilayer_mode,
@@ -3042,6 +3130,10 @@ void run_orbit_hdf5_engine(
     const int uv_st = clear_uv_mode ? 6 : (fit_cf ? 7 : 6);
     float *d_cf_c=nullptr, *d_cf_t=nullptr, *d_cf_p=nullptr;
     float *d_ctx3d=nullptr, *d_aux_spec=nullptr, *d_uv_probe=nullptr;
+    float *d_surf_a758=nullptr, *d_surf_brdf=nullptr, *d_surf_a1=nullptr;
+    uint8_t *d_surf_cnt=nullptr;
+    float *d_lat_t=nullptr, *d_lon_t=nullptr, *d_alb_isa=nullptr;
+    float *d_bd4_feat=nullptr, *d_bd7_feat=nullptr;
     if (cloud_ctx.loaded) {
         al(&d_ctx3d, (size_t)P_TILE * 4);
     }
@@ -3049,6 +3141,16 @@ void run_orbit_hdf5_engine(
         al(&d_aux_spec, (size_t)P_TILE * 6);
         if (!uv_probe_grid.empty()) al(&d_uv_probe, (size_t)P_TILE * 2);
     }
+    if (surf_map.loaded) {
+        d_surf_a758 = up(surf_map.a758);
+        d_surf_brdf = up(surf_map.brdf);
+        d_surf_a1   = up(surf_map.a1);
+        al(&d_surf_cnt, s5p_surf::SURF_NCELL);
+        CUDA_CHECK(cudaMemcpy(d_surf_cnt, surf_map.cnt.data(), s5p_surf::SURF_NCELL, cudaMemcpyHostToDevice));
+        al(&d_lat_t, P_TILE); al(&d_lon_t, P_TILE); al(&d_alb_isa, P_TILE);
+    }
+    if (bd4_grid.loaded) al(&d_bd4_feat, (size_t)P_TILE * 4);
+    if (bd7_grid.loaded) al(&d_bd7_feat, (size_t)P_TILE * 2);
     float *d_FKclr_A=nullptr, *d_FKclr_A_tr=nullptr, *d_FKclr_B=nullptr, *d_FKclr_B_tr=nullptr;
     float *d_y_uv=nullptr, *d_se_uv=nullptr, *d_FKuv=nullptr, *d_FKuv_tr=nullptr, *d_extra_p=nullptr;
     uint8_t *d_aer_sp=nullptr;
@@ -3239,6 +3341,8 @@ void run_orbit_hdf5_engine(
     double sum_auv = 0.0, sum_ssa388 = 0.0, sum_dalp = 0.0; size_t n_cuv_tot = 0;
     double sum_a1obs = 0.0, sum_h2o = 0.0, sum_ndvi = 0.0, sum_ring = 0.0, sum_o4 = 0.0;
     size_t n_fs_a1 = 0, n_fs_h2o = 0, n_fs_ndvi = 0, n_fs_uvp = 0;
+    double sum_o4_477 = 0.0, sum_blue_r = 0.0, sum_r2313 = 0.0, sum_tco = 0.0;
+    size_t n_bd4_v = 0, n_bd7_v = 0;
     pal(&h_xo, P_TILE * NX); pal(&h_zsurf, P_TILE); pal(&h_chi2, P_TILE); pal(&h_ic, P_TILE);
     if ((dualband_mode && fit_sif > 0) || clear_uv_mode) pal(&h_sif, P_TILE * 3);
     if (fit_cf) pal(&h_cf, P_TILE);
@@ -3656,6 +3760,47 @@ void run_orbit_hdf5_engine(
                 Pn, oidx.pure_l1b, dualband_mode, bilayer_mode, fit_ring,
                 d_aux_spec, d_uv_probe, d_sza, d_vza, d_zsurf, d_Tmet, d_xc, d_xp);
         }
+        if (surf_map.loaded && d_alb_isa) {
+            CUDA_CHECK(cudaMemcpy(d_lat_t, sl.lat, Pn * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_lon_t, sl.lon, Pn * sizeof(float), cudaMemcpyHostToDevice));
+            s5p_surf::k_apply_surfmap_adaptive<<<(Pn + 63) / 64, 64>>>(
+                Pn, oidx.pure_l1b, bilayer_mode,
+                d_surf_a758, d_surf_brdf, d_surf_a1, d_surf_cnt,
+                d_lat_t, d_lon_t, d_vza, d_gpx, d_zsurf, d_aodp,
+                d_xc, d_xp, d_alb_isa, h_isa[2]);
+        }
+        if (d_bd4_feat || d_bd7_feat) {
+            if (d_bd4_feat) {
+                std::vector<float> h4((size_t)Pn * 4, NAN);
+                for (int i = 0; i < Pn; ++i) {
+                    int sc = sl.scanline[i], gx = sl.gpx[i];
+                    if (sc >= 0 && sc < bd4_grid.n_scan && gx >= 0 && gx < bd4_grid.n_gpx) {
+                        const float* src = bd4_grid.feat4.data() + ((size_t)sc * bd4_grid.n_gpx + gx) * 4;
+                        for (int k = 0; k < 4; ++k) h4[i*4+k] = src[k];
+                        if (std::isfinite(src[3])) { sum_blue_r += src[2]; sum_o4_477 += src[3]; ++n_bd4_v; }
+                    }
+                }
+                CUDA_CHECK(cudaMemcpy(d_bd4_feat, h4.data(), (size_t)Pn * 4 * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            if (d_bd7_feat) {
+                std::vector<float> h7((size_t)Pn * 2, NAN);
+                for (int i = 0; i < Pn; ++i) {
+                    int sc = sl.scanline[i], gx = sl.gpx[i];
+                    if (sc >= 0 && sc < bd7_grid.n_scan && gx >= 0 && gx < bd7_grid.n_gpx) {
+                        const float* src = bd7_grid.feat2.data() + ((size_t)sc * bd7_grid.n_gpx + gx) * 2;
+                        h7[i*2+0] = src[0]; h7[i*2+1] = src[1];
+                        if (std::isfinite(src[0])) {
+                            sum_r2313 += src[0];
+                            if (std::isfinite(src[1])) sum_tco += src[1];
+                            ++n_bd7_v;
+                        }
+                    }
+                }
+                CUDA_CHECK(cudaMemcpy(d_bd7_feat, h7.data(), (size_t)Pn * 2 * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            k_apply_bd4_swir_priors<<<(Pn + 63) / 64, 64>>>(
+                Pn, auto_phase, bilayer_mode, d_bd4_feat, d_bd7_feat, d_zsurf, d_xc, d_xp, d_aer_sp);
+        }
         if (cloud_ctx.loaded && d_ctx3d) {
             std::vector<float> h_ctx((size_t)Pn * 4, 0.0f);
             for (int i = 0; i < Pn; ++i) {
@@ -3759,7 +3904,7 @@ void run_orbit_hdf5_engine(
                         d_y_B, d_se_B, d_FKnom_B, d_wlnom_B, d_irB_nat_wl, d_irB_nat_n,
                         d_xc, d_xp, d_isa, d_gam, d_cc, d_chi2, d_xt,
                         fit_sif, d_Ksif_A, d_Ksif_B, d_sif_c, d_sif_t,
-                        clear_uv_mode, d_y_uv, d_se_uv, d_FKuv, d_extra_p);
+                        clear_uv_mode, d_y_uv, d_se_uv, d_FKuv, d_extra_p, d_alb_isa);
                     k_pack_band6_state<<<(n_act + 63) / 64, 64>>>(n_act, d_al, d_xt, d_xb5);
                     eval_compact(n_act, nj, d_xb5, d_FKtr);
                     eval_band5(n_act, nj, d_xt, d_FKtr_B, clear_uv_mode ? d_sif_t : nullptr);
@@ -3771,11 +3916,11 @@ void run_orbit_hdf5_engine(
                         d_xc, d_xt, d_xp, d_isa, d_cc, d_chi2, d_gam, d_ic,
                         fit_sif, d_Ksif_A, nj ? d_Ksif_A_tr : d_Ksif_A,
                         d_Ksif_B, nj ? d_Ksif_B_tr : d_Ksif_B, d_sif_c, d_sif_t,
-                        clear_uv_mode, nj ? 6 : 1, d_y_uv, d_se_uv, d_FKuv, d_FKuv_tr, d_extra_p);
+                        clear_uv_mode, nj ? 6 : 1, d_y_uv, d_se_uv, d_FKuv, d_FKuv_tr, d_extra_p, d_alb_isa);
                 } else {
-                    k_oe_propose_compact<<<n_act, 128>>>(n_act, N_nom, fk_stride, d_al, d_y, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_xp, d_isa, d_gam, d_cc, d_chi2, d_xt, d_gpx, d_ir_nat_wl, d_ir_nat_n, bilayer_mode);
+                    k_oe_propose_compact<<<n_act, 128>>>(n_act, N_nom, fk_stride, d_al, d_y, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_xp, d_isa, d_gam, d_cc, d_chi2, d_xt, d_gpx, d_ir_nat_wl, d_ir_nat_n, bilayer_mode, d_alb_isa);
                     eval_compact(n_act, nj, d_xt, d_FKtr);
-                    k_oe_accept_compact<<<n_act, 128>>>(n_act, N_nom, fk_stride, nj ? fk_stride : 1, d_al, d_af, d_y, d_se, d_wlnom, d_rring, d_FKnom, d_FKtr, d_xc, d_xt, d_xp, d_isa, d_cc, d_chi2, d_gam, d_ic, d_gpx, d_ir_nat_wl, d_ir_nat_n, bilayer_mode);
+                    k_oe_accept_compact<<<n_act, 128>>>(n_act, N_nom, fk_stride, nj ? fk_stride : 1, d_al, d_af, d_y, d_se, d_wlnom, d_rring, d_FKnom, d_FKtr, d_xc, d_xt, d_xp, d_isa, d_cc, d_chi2, d_gam, d_ic, d_gpx, d_ir_nat_wl, d_ir_nat_n, bilayer_mode, d_alb_isa);
                 }
                 k_compact_active<<<1, 1>>>(Pn, d_af, d_al, d_na);
                 CUDA_CHECK(cudaMemcpy(&n_act, d_na, 4, cudaMemcpyDeviceToHost));
@@ -3793,9 +3938,9 @@ void run_orbit_hdf5_engine(
                         Pn, N_nom, N_nom_B, d_se, d_FKnom, d_wlnom, d_gpx, d_ir_nat_wl, d_ir_nat_n,
                         d_se_B, d_FKnom_B, d_wlnom_B, d_irB_nat_wl, d_irB_nat_n, d_xc, d_isa, d_diag, d_cov4,
                         fit_sif, d_Ksif_A, d_Ksif_B,
-                        clear_uv_mode, d_y_uv, d_se_uv, d_FKuv);
+                        clear_uv_mode, d_y_uv, d_se_uv, d_FKuv, d_alb_isa);
                 } else {
-                    k_oe_posterior_diagnostics<<<Pn, 128>>>(Pn, N_nom, fk_stride, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_isa, d_diag, d_cov4, d_gpx, d_ir_nat_wl, d_ir_nat_n);
+                    k_oe_posterior_diagnostics<<<Pn, 128>>>(Pn, N_nom, fk_stride, d_se, d_FKnom, d_wlnom, d_rring, d_xc, d_isa, d_diag, d_cov4, d_gpx, d_ir_nat_wl, d_ir_nat_n, d_alb_isa);
                 }
                 CUDA_CHECK(cudaMemcpy(h_diag, d_diag, Pn * 7 * 4,  cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_cov4, d_cov4, Pn * 16 * 4, cudaMemcpyDeviceToHost));
@@ -3921,6 +4066,14 @@ void run_orbit_hdf5_engine(
                n_fs_uvp  ? (sum_ring / n_fs_uvp)  : 0.0,
                n_fs_uvp  ? (sum_o4   / n_fs_uvp)  : 0.0, n_fs_uvp);
     }
+    if (n_bd4_v > 0) {
+        printf("[BD4-O4] Diagnostics (N=%zu): mean tau_O4_477=%+.5f, mean blue_ratio=%+.4f\n",
+               n_bd4_v, sum_o4_477 / n_bd4_v, sum_blue_r / n_bd4_v);
+    }
+    if (n_bd7_v > 0) {
+        printf("[BD7-SWIR] Diagnostics (N=%zu): mean r2313=%.4f, mean tau_CO_2328=%.4f\n",
+               n_bd7_v, sum_r2313 / n_bd7_v, sum_tco / n_bd7_v);
+    }
     printf("[DISAMAR-ORBIT-GPU] mode=%s stokes=%d task=%s P=%u tile=%d max_iter=%d met=%s pure_l1b=%d | GPU=%.3f s (%.2f ms/px = %.1f px/s) | total_wall=%.3f s (%.1f px/s, incl HDF5)\n",
            mode_name, USE_VEC3 ? 3 : 1, do_retrieve ? "retrieve" : "forward", done_px, P_TILE, max_iter, met_src.c_str(), oidx.pure_l1b ? 1 : 0,
            gpu_sec, 1000.0*gpu_sec/std::max(1u, done_px), done_px/std::max(1e-9, gpu_sec), wall_sec, done_px/std::max(1e-9, wall_sec));
@@ -3998,6 +4151,9 @@ void run_orbit_hdf5_engine(
     if (d_ctx3d) cudaFree(d_ctx3d);
     if (d_aux_spec) cudaFree(d_aux_spec);
     if (d_uv_probe) cudaFree(d_uv_probe);
+    if (d_surf_a758) { cudaFree(d_surf_a758); cudaFree(d_surf_brdf); cudaFree(d_surf_a1); cudaFree(d_surf_cnt); cudaFree(d_lat_t); cudaFree(d_lon_t); cudaFree(d_alb_isa); }
+    if (d_bd4_feat) cudaFree(d_bd4_feat);
+    if (d_bd7_feat) cudaFree(d_bd7_feat);
     if (d_FKclr_B) { cudaFree(d_FKclr_B); cudaFree(d_FKclr_B_tr); }
     if (d_xb5 && !d_Clut_B) cudaFree(d_xb5);
     if (d_ir_peak)    cudaFree(d_ir_peak);
@@ -4014,6 +4170,7 @@ void run_orbit_hdf5_engine(
 
 int main(int argc, char** argv) {
     std::string in_path, l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, out_path, nc_out_path, osse_out_path, mode = "warp6", task = "retrieve", phase_mode = "hg";
+    std::string build_surf_dir, surf_map_out, surf_map_path, l1b_b4_path, l1b_b7_path, ir_sir_path;
     int max_iter = 6, tile = 256, max_pixels = 0, stokes_dim = 1, osse_n_per_regime = 0, fit_sif = 0;
     bool write_spectra = true, fit_ring = false, fit_shift = true, fit_ssa = false, fit_dz = false, bilayer_mode = false, dualband_sim = false, fit_uv_ssa = false, fit_cf = false, clear_uv = false, cloud_ctx = false, full_spec = false;
     bool use_au_scale = true, use_per_px_met = true, use_row_isrf = true, test_vector = false;
@@ -4061,6 +4218,12 @@ int main(int argc, char** argv) {
         else if (a == "--clear-uv" && i+1 < argc) clear_uv = (atoi(argv[++i]) != 0);
         else if (a == "--cloud-ctx" && i+1 < argc) cloud_ctx = (atoi(argv[++i]) != 0);
         else if (a == "--full-spec" && i+1 < argc) full_spec = (atoi(argv[++i]) != 0);
+        else if (a == "--build-surf-map" && i+1 < argc) build_surf_dir = argv[++i];
+        else if (a == "--surf-map-out" && i+1 < argc) surf_map_out = argv[++i];
+        else if (a == "--surf-map" && i+1 < argc) surf_map_path = argv[++i];
+        else if (a == "--l1b-b4" && i+1 < argc) l1b_b4_path = argv[++i];
+        else if (a == "--l1b-b7" && i+1 < argc) l1b_b7_path = argv[++i];
+        else if (a == "--ir-sir" && i+1 < argc) ir_sir_path = argv[++i];
         else if (a == "--uv-bin" && i+1 < argc) uv_bin_path = argv[++i];
         else if (a == "--uv-ssa" && i+1 < argc) uv_ssa_prior = (float)atof(argv[++i]);
         else if (a == "--uv-aae" && i+1 < argc) uv_aae = (float)atof(argv[++i]);
@@ -4174,6 +4337,28 @@ int main(int argc, char** argv) {
 
     bool do_retrieve = (task != "forward");
 
+    if (!build_surf_dir.empty()) {
+#ifndef HAVE_HDF5
+        fprintf(stderr, "Error: binary built without libhdf5 support\n");
+        return 1;
+#else
+        if (ir_uvn_path.empty() || surf_map_out.empty()) {
+            fprintf(stderr, "Error: --build-surf-map requires --ir-uvn <IR_UVN.nc> and --surf-map-out <out.surfmap>\n");
+            return 1;
+        }
+        // Load BAND6_IRRADIANCE wavelength grid & irradiance directly from IR_UVN
+        hid_t fir = H5Fopen(ir_uvn_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (fir < 0) { fprintf(stderr, "[SURF14] Cannot open IR_UVN: %s\n", ir_uvn_path.c_str()); return 1; }
+        std::vector<hsize_t> di_e;
+        std::vector<float> irr6;
+        bool ok_i = s5p_b47::read_nd_f32(fir, "/BAND6_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/irradiance", di_e, irr6);
+        H5Fclose(fir);
+        if (!ok_i || di_e.size() < 2) { fprintf(stderr, "[SURF14] Missing BAND6_IRRADIANCE\n"); return 1; }
+        int irr_ng = (int)di_e[di_e.size() - 2], irr_nc = (int)di_e[di_e.size() - 1];
+        return s5p_surf::build_surfmap_from_dir(build_surf_dir, irr6, irr_ng, irr_nc, surf_map_out) ? 0 : 1;
+#endif
+    }
+
     if (!l1b_path.empty()) {
 #ifndef HAVE_HDF5
         fprintf(stderr, "Error: binary built without libhdf5 support (rebuild via build.sh with hdf5.h installed)\n");
@@ -4237,16 +4422,16 @@ int main(int argc, char** argv) {
         }
         if (stokes_dim == 3) {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, surf_map_path, l1b_b4_path, l1b_b7_path, ir_sir_path, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 3, "warp6_vec3");
         } else if (mode == "warp6") {
             float tl = (cli_tlow > 0) ? cli_tlow : 3.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 1.0e-3f;
-            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
+            run_orbit_hdf5_engine<6, 12, 6, 5, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, surf_map_path, l1b_b4_path, l1b_b7_path, ir_sir_path, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 0, "warp6");
         } else if (mode == "balanced8") {
             float tl = (cli_tlow > 0) ? cli_tlow : 2.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 5.0e-4f;
-            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
+            run_orbit_hdf5_engine<8, 16, 8, 6, 16, true>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, surf_map_path, l1b_b4_path, l1b_b7_path, ir_sir_path, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 1, "balanced8");
         } else if (mode == "gold10") {
             float tl = (cli_tlow > 0) ? cli_tlow : 1.0e-4f, th = (cli_thigh > 0) ? cli_thigh : 3.0e-4f;
-            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
+            run_orbit_hdf5_engine<10, 33, 12, 6, 16, false>(l1b_path, l2_path, cloud_path, met_path, dem_path, lut_path, isrf_path, l1b_b5_path, lut_b5_path, isrf_b5_path, l1b_b3_path, ir_uvn_path, uv_cache_out, uv_bin_path, uv_ssa_prior, uv_aae, fit_uv_ssa, fit_cf, uv_surf_alb, clear_uv, auto_phase, cloud_ctx, full_spec, surf_map_path, l1b_b4_path, l1b_b7_path, ir_sir_path, aai_min, uv_ler_max, nc_out_path, fout, do_retrieve, max_iter, tile, write_spectra, qa_min, max_pixels, fit_ring, fit_shift, fit_ssa, fit_dz, bilayer_mode, dualband_sim, angstrom_exp, fit_sif, aer_ssa_prior, aer_dz_prior, use_au_scale, use_per_px_met, cloud_refl_max, tl, th, 2, "gold10");
         } else {
             fprintf(stderr, "Unknown --mode '%s'\n", mode.c_str()); if (fout) fclose(fout); return 1;
         }

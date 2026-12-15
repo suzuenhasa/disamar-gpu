@@ -500,7 +500,8 @@ __global__ void k_oe_propose_dualband(
     int fit_sif = 0, const float* __restrict__ K_sif_A = nullptr, const float* __restrict__ K_sif_B = nullptr,
     const float* __restrict__ sif_cur = nullptr, float* __restrict__ sif_trial_out = nullptr,
     bool clear_uv = false, const float* __restrict__ y_uv = nullptr, const float* __restrict__ se_uv = nullptr,
-    const float* __restrict__ FK_uv = nullptr, const float* __restrict__ extra_prior = nullptr)
+    const float* __restrict__ FK_uv = nullptr, const float* __restrict__ extra_prior = nullptr,
+    const float* __restrict__ alb_isa_px = nullptr)
 {
     constexpr int NS = 11; // 0..7 standard dual-band; 8..10 = [SIF_687, SIF_760, A2_B] OR [A_uv, SSA_388, d_alpha]
     constexpr int NLOC = 1 + (NS * (NS + 1)) / 2 + NS + 1; // 1 + 66 + 11 + 1 = 79
@@ -604,6 +605,7 @@ __global__ void k_oe_propose_dualband(
         for (int i = 0; i < NS; ++i) { g[i] = sm[0][67 + i]; for (int j = i; j < NS; ++j) { H[i][j] = sm[0][id]; H[j][i] = sm[0][id]; ++id; } }
         double inv_sa_all[NS];
         for (int i = 0; i < NX; ++i) inv_sa_all[i] = inv_sa[i];
+        if (alb_isa_px) inv_sa_all[2] = (double)alb_isa_px[p];
         // Per-pixel ocean-tightened albedo prior when running pure-L1B (no DLER)
         if (x_prior[p*NX + 2] < 0.040f && inv_sa_all[2] < 2000.0) {
             inv_sa_all[2] = 1.0 / (0.018 * 0.018);
@@ -706,7 +708,8 @@ __global__ void k_oe_accept_dualband(
     bool clear_uv = false, int uv_tr_stride = 1,
     const float* __restrict__ y_uv = nullptr, const float* __restrict__ se_uv = nullptr,
     float* __restrict__ FK_uv_cur = nullptr, const float* __restrict__ FK_uv_tr = nullptr,
-    const float* __restrict__ extra_prior = nullptr)
+    const float* __restrict__ extra_prior = nullptr,
+    const float* __restrict__ alb_isa_px = nullptr)
 {
     int ai = blockIdx.x; if (ai >= n_act) return;
     int p = act_list[ai], tid = threadIdx.x;
@@ -761,8 +764,8 @@ __global__ void k_oe_accept_dualband(
         float n_eff = fmaxf(1.0f, sm_n[0]);
         bool is_ocn = (x_prior[p*NX + 2] < 0.040f);
         for (int i = 0; i < NX; ++i) {
-            double isa = inv_sa[i];
-            if (is_ocn && inv_sa[2] < 2000.0f) {
+            double isa = (i == 2 && alb_isa_px) ? (double)alb_isa_px[p] : (double)inv_sa[i];
+            if (is_ocn && isa < 2000.0) {
                 if (i == 2) isa = 1.0 / (0.018 * 0.018);
                 if (i == 6) isa = 1.0 / (0.020 * 0.020);
             }
@@ -823,7 +826,7 @@ __global__ void k_oe_posterior_dualband(
     float* __restrict__ diag_out, float* __restrict__ cov4x4_out,
     int fit_sif = 0, const float* __restrict__ K_sif_A = nullptr, const float* __restrict__ K_sif_B = nullptr,
     bool clear_uv = false, const float* __restrict__ y_uv = nullptr, const float* __restrict__ se_uv = nullptr,
-    const float* __restrict__ FK_uv = nullptr)
+    const float* __restrict__ FK_uv = nullptr, const float* __restrict__ alb_isa_px = nullptr)
 {
     constexpr int NS = 11;
     constexpr int NTRI = (NS * (NS + 1)) / 2; // 66
@@ -882,6 +885,7 @@ __global__ void k_oe_posterior_dualband(
         double A[NS][NS], Inv[NS][NS]; int id = 0;
         double inv_sa_all[NS];
         for (int i = 0; i < NX; ++i) inv_sa_all[i] = (double)inv_sa[i];
+        if (alb_isa_px) inv_sa_all[2] = (double)alb_isa_px[p];
         if (do_cuv) {
             inv_sa_all[8]  = 1.0 / (0.06 * 0.06);
             inv_sa_all[9]  = 1.0 / (0.06 * 0.06);
