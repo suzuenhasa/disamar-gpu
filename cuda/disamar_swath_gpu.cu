@@ -4562,6 +4562,13 @@ int main(int argc, char** argv) {
         else if (a == "--max-iter" && i+1 < argc) max_iter = atoi(argv[++i]);
         else if (a == "--tile" && i+1 < argc) tile = atoi(argv[++i]);
         else if (a == "--max-pixels" && i+1 < argc) max_pixels = atoi(argv[++i]);
+        else if (a == "--bbox" && i+1 < argc) {
+            float b0, b1, b2, b3;
+            if (sscanf(argv[++i], "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
+                s5p_h5::g_cli_bbox = {true, b0, b1, b2, b3};
+                printf("[BBOX] Regional scanline/pixel filter enabled: lat=[%.2f..%.2f], lon=[%.2f..%.2f]\n", b0, b1, b2, b3);
+            }
+        }
         else if (a == "--qa-min" && i+1 < argc) qa_min = (float)atof(argv[++i]);
         else if (a == "--cloud-refl-max" && i+1 < argc) cloud_refl_max = (float)atof(argv[++i]);
         else if (a == "--write-spectra" && i+1 < argc) write_spectra = (atoi(argv[++i]) != 0);
@@ -4617,6 +4624,7 @@ int main(int argc, char** argv) {
                    "                      [--phase hg|mie_smoke|mie_dust|spheroid_dust|auto] [--clear-uv 0|1] [--selective-5band 0|1]\n"
                    "                      [--full-spec 0|1] [--spatial-mrf 0|1] [--cloud-3d-adj 0|1] [--twolayer 0|1] [--warm-start 0|1]\n"
                    "                      [--aai-min -999] [--uv-ler-max 0.34] [--qa-min 0.5] [--max-pixels 0] [--max-iter 6]\n"
+                   "                      [--bbox lat_min,lat_max,lon_min,lon_max]\n"
                    "                      [--bilayer 0|1] [--cloud-ctx 0|1] [--fit-cf 0|1] [--fit-uv-ssa 0|1] [--fit-sif 0|1|2]\n"
                    "                      [--fit-ssa 0|1] [--fit-dz 0|1] [--fit-shift 1] [--fit-ring 0] [--use-row-isrf 1]\n"
                    "                      [--write-spectra 0] [--osse-sweep N] [--test-vector]\n"

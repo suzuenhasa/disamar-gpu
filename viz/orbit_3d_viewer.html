@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>DISAMAR-GPU 3D Atmospheric Layer Explorer</title>
+<title>DISAMAR · Terrain and atmosphere</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -145,35 +145,45 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 </style>
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
-  }
-}
-</script>
+<link rel="stylesheet" href="globe/viewer.css?v=98ee439fd152">
 </head>
 <body>
 <div id="canvas-wrap"></div>
 
 <div id="loading">
   <div class="spinner"></div>
-  <div id="loading-msg">Loading 3D Sentinel-5P Orbit Layers...</div>
+  <div id="loading-msg">Preparing the atmosphere…</div>
 </div>
 
+<div id="science" hidden>
 <div id="panel">
   <div id="panel-header">
     <h1>DISAMAR-GPU 3D <span class="badge">LIVE WEBGL</span></h1>
     <div class="sub">Interactive Atmospheric Layer Explorer</div>
   </div>
   <div id="panel-body">
-    <div class="sec-title">Orbit Dataset</div>
+    <div class="sec-title">Orbit dataset</div>
     <div class="btn-row">
       <button class="pill-btn active" id="btn-orb-40181">40181 Sahara</button>
       <button class="pill-btn" id="btn-orb-39588">39588 E. Canada</button>
       <button class="pill-btn" id="btn-orb-39589">39589 Alberta</button>
       <button class="pill-btn" id="btn-orb-mosaic">39588+39589 Mosaic</button>
+      <button class="pill-btn" id="btn-orb-blacksummer">Black Summer 10-Day</button>
+    </div>
+
+    <div class="sec-title">3D Wind Advection &amp; Real Sun</div>
+    <div id="pin-wind-box">
+      <div class="pin-wind-row">
+        <button class="pill-btn" id="pin-wind-play" style="flex:1.4;">▶ Play 3D Wind</button>
+        <button class="pill-btn" id="pin-wind-stop" style="flex:0.7;">Static</button>
+      </div>
+      <div class="ctrl-row" style="margin-top:6px;">
+        <div class="ctrl-head"><span id="pin-wind-clock">2025-06-03 · 19:29 UTC</span><span class="ctrl-val" id="pin-wind-meta">ECMWF 3D</span></div>
+        <input type="range" id="pin-wind-scrub" min="0" max="47" step="0.05" value="14" />
+      </div>
+      <label style="font-size:11px; color:#cbd5e1; display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:4px;">
+        <input type="checkbox" id="chk-pin-realsun" style="accent-color:#ffbf89;" /> Real Sun &amp; Day/Night Terminator (UTC)
+      </label>
     </div>
 
     <div class="sec-title">Quick Compare Modes</div>
@@ -233,7 +243,7 @@
 <div id="hud-top">
   <div class="orb-title" id="hud-orb-title">Orbit 40181</div>
   <div id="hud-stats">Loading telemetry...</div>
-  <div class="hint">Left-drag: Rotate • Right-drag: Pan • Scroll: Zoom • Tip: Tilt low to see 3D plume altitude over clouds!</div>
+  <div class="hint">Drag to rotate • Right-drag to pan • Scroll to zoom</div>
 </div>
 
 <div id="legend">
@@ -251,10 +261,149 @@
   </div>
 </div>
 
-<script type="module">
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+</div>
+<header id="bar">
+  <div class="brand"><svg viewBox="0 0 44 36" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 23a15 15 0 1 1 29-6M9 27a15 15 0 0 0 27-6"/><ellipse cx="22" cy="18" rx="22" ry="5" transform="rotate(-24 22 18)" stroke="#ffb982" stroke-width="1.7"/></svg>DISAMAR</div>
+  <nav class="frost" aria-label="Viewing mode">
+    <button id="cinema" data-icon="cinema" aria-pressed="true">Cinema</button>
+    <button id="pinpoint" data-icon="points" aria-pressed="false">Pinpoint</button>
+  </nav>
+  <div class="actions">
+    <button id="layers" class="frost" data-icon="layers" aria-label="Layers" aria-expanded="false" aria-controls="settings"><span>Layers</span></button>
+    <button id="info" class="round frost" data-icon="info" aria-label="About the scene" aria-expanded="false" aria-controls="about"></button>
+    <button id="full" class="round frost" data-icon="full" aria-label="Fullscreen"></button>
+  </div>
+</header>
+<main id="experience">
+  <div id="shade"></div>
+  <section id="story">
+    <div id="caption"><span id="stamp"></span><i></i><span id="record"></span></div>
+    <h1 id="place"></h1>
+    <p id="description"></p>
+    <div class="playrow">
+      <button id="side" data-icon="horizon" aria-controls="profile">Side view</button>
+      <button id="tour" class="frost"><span id="tour-icon" data-icon="play"></span><span id="play-text">Play flyover</span></button>
+      <button id="btn-wind-cinema" class="frost" aria-pressed="false" title="Animate 3D ECMWF wind advection across Canada">3D Wind</button>
+      <button id="reset" class="round frost" data-icon="reset" aria-label="Reset scene" title="Reset scene"></button>
+    </div>
+  </section>
+  <div id="pins"></div>
+  <i id="position" hidden></i>
+  <section class="frost sheet" id="sample" hidden>
+    <button class="dismiss" data-icon="close" aria-label="Close reading"></button>
+    <div class="eyebrow" id="sample-type"></div>
+    <h2 id="reading"></h2>
+    <div id="datum">above sea level</div>
+    <div id="measurement"></div>
+    <div id="ground-reading"></div>
+    <div id="depth"></div>
+    <p id="site"></p>
+    <div class="reading-actions">
+      <button id="sample-side" data-icon="horizon">Side view</button>
+      <button id="visit" data-icon="focus">Look closer</button>
+    </div>
+  </section>
+  <section class="viewkeys frost" aria-label="Camera controls">
+    <button data-icon="plus" id="near" title="Zoom in" aria-label="Zoom in"></button>
+    <button data-icon="minus" id="far" title="Zoom out" aria-label="Zoom out"></button>
+    <hr>
+    <button data-icon="globe" id="global" title="Whole Earth" aria-label="Whole Earth"></button>
+    <button data-icon="horizon" id="horizon" title="Horizon" aria-label="Horizon"></button>
+  </section>
+  <section id="profile" aria-label="Side view of airborne particles" hidden>
+    <div id="cross-head">
+      <button class="frost" id="back" data-icon="globe">Globe</button>
+      <div><h2 id="section-name"></h2><p>Drag across the haze <span>·</span> Thickness is illustrated</p></div>
+    </div>
+    <div id="ruler"></div>
+    <div id="guide"><i id="centre"></i><i id="foot"></i></div>
+    <div id="probe-card" class="frost">
+      <div id="probe-location"></div>
+      <strong id="probe-height"></strong>
+      <div id="probe-air"></div>
+    </div>
+    <input type="range" id="cross-sample" min="0" max="511" aria-label="Select a sample from west to east">
+  </section>
+  <section id="wind-bar" class="frost" aria-label="3D wind advection playback" hidden>
+    <div class="wind-head">
+      <div class="wind-btns">
+        <button id="wind-play" type="button">▶ Play</button>
+        <button id="wind-speed" type="button" title="Playback speed">1×</button>
+      </div>
+      <div class="wind-meta">
+        <strong id="wind-clock">2025-06-03 · 19:29 UTC</strong>
+        <span id="wind-sun-info">☀ Subsolar</span>
+        <span id="wind-status-msg"></span>
+      </div>
+      <button id="wind-close" class="dismiss" data-icon="close" aria-label="Exit 3D wind playback" title="Exit 3D wind"></button>
+    </div>
+    <div class="wind-track">
+      <input type="range" id="wind-scrub" min="0" max="47" step="0.05" value="14" aria-label="3D wind time">
+      <div id="wind-markers"></div>
+    </div>
+  </section>
+  <footer>
+    <div id="orbit-list" role="group" aria-label="Scenes">
+      <button data-orbit="40181" aria-pressed="true"><span class="preview"></span><span>Sahara</span></button>
+      <button data-orbit="39588"><span class="preview"></span><span>East Canada</span></button>
+      <button data-orbit="39589"><span class="preview"></span><span>Alberta</span></button>
+      <button data-orbit="mosaic"><span class="preview"></span><span>Canada mosaic</span></button>
+      <button data-orbit="blacksummer"><span class="preview"></span><span>Black Summer</span></button>
+    </div>
+    <div id="gesture" data-icon="mouse">Drag to orbit<span>·</span>Scroll to zoom</div>
+    <div id="sun-panel">
+      <div>
+        <label for="light">Sunlight</label>
+        <div class="sun-right">
+          <output for="light" id="phase">Golden hour</output>
+          <button id="btn-real-sun" type="button" aria-pressed="false" title="Lock sun to true astronomical UTC sky position">Real Sun</button>
+        </div>
+      </div>
+      <div id="scrub"><button data-icon="moon" aria-label="Night" id="night" title="Night"></button>
+        <input type="range" id="light" min="0" max="100" value="49">
+        <button data-icon="sun" aria-label="Daylight" id="day" title="Daylight"></button>
+      </div>
+    </div>
+  </footer>
+  <section id="settings" class="frost sheet" hidden>
+    <button class="dismiss" data-icon="close" aria-label="Close layers"></button>
+    <h2>Layers</h2>
+    <label class="tune"><span id="particles">Dust</span><output for="mist"></output>
+      <input id="mist" type="range" min="0" max="100" value="100"></label>
+    <label class="tune">Clouds<output for="weather"></output>
+      <input id="weather" type="range" min="0" max="100" value="12"></label>
+    <label class="tune">Vertical scale<output for="stretch"></output>
+      <input id="stretch" type="range" min="1" max="35" value="10"></label>
+    <p>Vertical scale stretches the terrain and atmospheric layers together. Readings stay in real kilometres.</p>
+    <label class="check">Terrain relief<input type="checkbox" id="relief" checked></label>
+    <label class="check">City lights<input type="checkbox" id="cities" checked></label>
+    <label class="check">Sample markers<input type="checkbox" id="markers" checked></label>
+    <button id="clean" data-icon="eye">Hide controls</button>
+  </section>
+  <button id="show" class="round frost" data-icon="eye" aria-label="Show controls" hidden></button>
+</main>
+<section class="frost sheet" id="about" hidden>
+  <button class="dismiss" data-icon="close" aria-label="Close guide"></button>
+  <div class="eyebrow">Sentinel-5P &nbsp; / &nbsp; TROPOMI</div>
+  <h2>Inside the atmosphere</h2>
+  <p><b>Airborne particles</b> such as dust and smoke scatter and absorb light. The warm haze follows the 5-band aerosol mid-height, optical depth and UV aerosol index. These data don’t give particle counts or PM2.5 concentrations.</p>
+  <p><b>Side view</b> looks across a narrow west-to-east strip. From a globe reading, choose Side view to cut through that point. Drag to see a sample’s midpoint above sea level and its distance above local ground. A layer may sit close to the surface or float kilometres above it. Its thickness and fine texture are illustrated.</p>
+  <p><b>Cinema</b> starts with 10× vertical scale. Tap a marker or the globe to read the original height. Drag to move, pinch or scroll to zoom, or Shift-drag to tilt.</p>
+  <p><b>Terrain and particles</b> share a height scale. Tap a plume to see the ground elevation at the satellite pixel and the height of the layer above it. Elsewhere, land elevations are approximate. The NASA map is a summer backdrop with a 6.4 km elevation ceiling.</p>
+  <p>Clouds use ESA cloud fraction and top height over an illustrative backdrop. Use Layers to adjust their visibility. Lighting is simulated. The Canada mosaic joins two passes on the same day.</p>
+  <p><b>Pinpoint</b> plots the individual exported samples and gives you the full set of comparisons and filters.</p>
+  <p class="credit">Land and elevation from NASA Earth Observatory’s <a href="https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/" target="_blank" rel="noopener">Blue Marble</a>. City lights use NASA’s <a href="https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/" target="_blank" rel="noopener">2016 Black Marble</a> night composite. Their colour and glow are simulated. Background clouds and fallback maps by <a href="https://www.solarsystemscope.com/textures/" target="_blank" rel="noopener">Solar System Scope</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), adapted by Three.js and shaded here.</p>
+</section>
+<div id="notice" role="status" hidden></div>
 
+<script src="globe/three.js?v=ccfb5500e619"></script>
+<script src="globe/earth.js?v=69d07b7318e0"></script>
+<script src="globe/earth-detail.js?v=1ac15bb7e834"></script>
+<script src="globe/surface.js?v=5ccb63ea52f4"></script>
+<script src="globe/sky.js?v=3a97c31e3543"></script>
+<script>
+'use strict';
+const { OrbitControls }=THREE;
 const EARTH_R = 6.371; // 1 unit = 1000 km
 
 // Convert lat/lon/alt(km) -> THREE.Vector3
@@ -278,12 +427,23 @@ scene.background = new THREE.Color(0x050810);
 const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.05, 120.0);
 camera.position.set(14.0, 5.5, 5.0);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2.0));
-renderer.setSize(window.innerWidth, window.innerHeight);
+function startRenderer(){
+  try{
+    return new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'});
+  }catch(error){
+    document.body.classList.add('failed');
+    document.querySelector('.spinner').hidden=true;
+    document.getElementById('loading-msg').textContent='The globe needs WebGL 2. Enable hardware acceleration or open this file in another browser.';
+    throw error;
+  }
+}
+const renderer=startRenderer();
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight,false);
 wrap.appendChild(renderer.domElement);
 
 const controls = new OrbitControls(camera, renderer.domElement);
+controls.enabled=false;
 controls.enableDamping = true;
 controls.dampingFactor = 0.06;
 controls.minDistance = 6.75;
@@ -310,10 +470,20 @@ controls.rotateSpeed = 0.65;
 // Dark Earth sphere + atmospheric limb halo
 const earthGeo = new THREE.SphereGeometry(EARTH_R, 96, 64);
 const earthMat = new THREE.ShaderMaterial({
+  uniforms: {
+    baseMap:{value:null}, heights:{value:null}, nightMap:{value:null}, nightEast:{value:null},
+    nightSpan:{value:1.0}, terrainOpacity:{value:0},
+    sunDir:{value:new THREE.Vector3(0.7, 0.5, 0.8)},
+    useRealSun:{value:0}
+  },
   vertexShader: `
     varying vec3 vNormal;
+    varying vec3 vWorldNormal;
+    varying vec2 vEarthUV;
     varying vec3 vViewPos;
     void main() {
+      vEarthUV=uv;
+      vWorldNormal = normalize(position);
       vNormal = normalize(normalMatrix * normal);
       vec4 mv = modelViewMatrix * vec4(position, 1.0);
       vViewPos = -mv.xyz;
@@ -321,16 +491,57 @@ const earthMat = new THREE.ShaderMaterial({
     }
   `,
   fragmentShader: `
+    uniform sampler2D baseMap, heights, nightMap, nightEast;
+    uniform float terrainOpacity, useRealSun, nightSpan;
+    uniform vec3 sunDir;
     varying vec3 vNormal;
+    varying vec3 vWorldNormal;
+    varying vec2 vEarthUV;
     varying vec3 vViewPos;
     void main() {
       vec3 N = normalize(vNormal);
       vec3 V = normalize(vViewPos);
-      vec3 L = normalize(vec3(0.7, 0.5, 0.8));
-      float ndl = max(dot(N, L), 0.0);
+      vec3 WN = normalize(vWorldNormal);
       float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-      vec3 base = mix(vec3(0.025, 0.045, 0.085), vec3(0.055, 0.095, 0.175), ndl);
-      vec3 col = base + vec3(0.14, 0.42, 0.85) * rim * 0.55;
+      vec3 col;
+      if (useRealSun > 0.5) {
+        float inc = dot(WN, normalize(sunDir));
+        float daylight = smoothstep(-0.16, 0.22, inc);
+        float twilight = exp(-inc * inc * 42.0);
+        vec3 dayBase = mix(vec3(0.03, 0.06, 0.12), vec3(0.07, 0.13, 0.23), max(0.0, inc));
+        vec3 nightBase = vec3(0.008, 0.015, 0.032);
+        if (terrainOpacity > 0.0) {
+          vec2 d = 1.0 / vec2(textureSize(heights, 0));
+          float gradient = texture2D(heights, vEarthUV - d).r - texture2D(heights, vEarthUV + d).r;
+          vec3 ground = texture2D(baseMap, vEarthUV).rgb * clamp(0.82 + 3.4 * gradient, 0.32, 1.48);
+          dayBase = mix(dayBase, ground * (0.42 + 0.72 * max(0.0, inc)), terrainOpacity * 0.78);
+        }
+        // Exact NASA Black Marble city lights (west/east hemisphere aware) on the night side
+        float city = 0.0;
+        if (nightSpan < 0.999) {
+          float east = step(0.5, vEarthUV.x);
+          float hx = (fract(vEarthUV.x * 2.0) - 0.5) * nightSpan + 0.5;
+          vec2 huv = vec2(hx, vEarthUV.y);
+          city = east > 0.5 ? texture2D(nightEast, huv).r : texture2D(nightMap, huv).r;
+        } else {
+          city = texture2D(nightMap, vEarthUV).r;
+        }
+        vec3 cityGlow = vec3(1.0, 0.76, 0.42) * smoothstep(0.06, 0.65, city) * 0.78 * (1.0 - daylight);
+        col = mix(nightBase + cityGlow, dayBase, daylight);
+        col += vec3(0.75, 0.28, 0.08) * twilight * 0.26;
+        col += vec3(0.14, 0.42, 0.85) * rim * (0.28 + 0.35 * daylight);
+      } else {
+        vec3 L = normalize(vec3(0.7, 0.5, 0.8));
+        float ndl = max(dot(N, L), 0.0);
+        vec3 base = mix(vec3(0.025, 0.045, 0.085), vec3(0.055, 0.095, 0.175), ndl);
+        if(terrainOpacity>0.){
+          vec2 d=1./vec2(textureSize(heights,0));
+          float gradient=texture2D(heights,vEarthUV-d).r-texture2D(heights,vEarthUV+d).r;
+          vec3 ground=texture2D(baseMap,vEarthUV).rgb*clamp(.8+3.6*gradient,.32,1.48);
+          base+=ground*terrainOpacity*.54;
+        }
+        col = base + vec3(0.14, 0.42, 0.85) * rim * 0.55;
+      }
       gl_FragColor = vec4(col, 1.0);
     }
   `
@@ -395,8 +606,12 @@ const coastGroup = new THREE.Group();
 scene.add(coastGroup);
 
 async function loadCoastlines() {
-  const res = await fetch('data/coastlines.json');
-  const cj = await res.json();
+  let cj;
+  if(location.protocol==='file:'){
+    await localScript('data/coastlines.js');
+    cj=window.localCoasts;
+    delete window.localCoasts;
+  }else cj=await (await fetch('data/coastlines.json')).json();
   function buildSegs(lines, color, opacity, rOff) {
     const pts = [];
     for (const ring of lines) {
@@ -415,7 +630,7 @@ async function loadCoastlines() {
 }
 
 // ============================================================================
-// GPU-accelerated 3D Atmospheric Point Shader (strict float GLSL100, 60 FPS!)
+// Atmospheric point shader
 // ============================================================================
 const LAYER_VERT = `
   attribute vec3 aGeo;      // latDeg, lonDeg, altKm
@@ -477,6 +692,7 @@ const LAYER_VERT = `
       if (aMetrics.y < uAaiMin) vis = 0.0;
     }
 
+    if(vis<.5){gl_Position=vec4(2.,2.,2.,1.);gl_PointSize=1.;return;}
     // Color calculation
     vAlphaMul = 1.0;
     if (uLayerType > 4.5) {
@@ -513,14 +729,15 @@ const LAYER_VERT = `
         else if (uLayerType < 1.5) vColor = vec3(1.00, 0.75, 0.23); // Fast Gold
         else                       vColor = vec3(1.00, 0.30, 0.43); // KNMI Coral
       }
-      vAlphaMul = 1.0;
+      vAlphaMul = smoothstep(0.0, 0.85, aMetrics.z);
     }
 
     vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
     gl_Position = projectionMatrix * mvPos;
     float distScale = clamp(18.0 / max(0.8, -mvPos.z), 0.85, 4.0);
     float sizeBoost = (uLayerType > 2.5 && uLayerType < 3.5) ? 1.45 : ((uLayerType > 4.5) ? 0.95 : 1.15);
-    gl_PointSize = vis * uPointSize * sizeBoost * distScale;
+    float fadeSize = (uLayerType < 2.5) ? (0.45 + 0.55 * vAlphaMul) : 1.0;
+    gl_PointSize = vis * uPointSize * sizeBoost * distScale * fadeSize;
   }
 `;
 
@@ -580,6 +797,12 @@ const CAMERA_PRESETS = {
     { name: 'Sask–Manitoba Bridge',  lat: 44, lon: -122, dist: 8.6,  tLat: 55, tLon: -102 },
     { name: 'Full 2-Orbit Swath',    lat: 18, lon: -106, dist: 17.5, tLat: 16, tLon: -95 },
   ],
+  'blacksummer': [
+    { name: 'Tasman Sea Mega-Plume', lat: -44, lon: 146, dist: 9.8,  tLat: -36, tLon: 158 },
+    { name: 'NSW / Victoria PyroCb', lat: -42, lon: 140, dist: 8.2,  tLat: -36, tLon: 150 },
+    { name: 'New Zealand Arrival',   lat: -47, lon: 162, dist: 8.6,  tLat: -41, tLon: 172 },
+    { name: 'Full SE Aus + NZ',      lat: -32, lon: 156, dist: 12.6, tLat: -36, tLon: 158 },
+  ],
 };
 
 // Shared global shader uniforms
@@ -617,6 +840,7 @@ function flyToPreset(p) {
 
 function applyLayerProp(key) {
   const st = layerState[key];
+  if(key==='terrain_dem')earthMat.uniforms.terrainOpacity.value=st.visible?st.opacity:0;
   const list = activeLayerMeshes[key] || [];
   for (const m of list) {
     m.visible = st.visible;
@@ -685,14 +909,36 @@ function buildCamPresets(orbId) {
   }
 }
 
+function localScript(src){
+  return new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.onload=()=>{script.remove();resolve()};
+    script.onerror=()=>{script.remove();reject(Error('Missing '+src+'. Run pack_orbits.py or open the viewer through a local server.'))};
+    script.src=src;
+    document.head.appendChild(script);
+  });
+}
 async function ensureSingleOrbit(orbId) {
   if (orbitCache[orbId]) return orbitCache[orbId];
-  const [metaRes, binRes] = await Promise.all([
-    fetch(`data/orbit${orbId}_meta.json`),
-    fetch(`data/orbit${orbId}_layers.bin`),
-  ]);
-  const meta = await metaRes.json();
-  const buf = await binRes.arrayBuffer();
+  let meta,buf;
+  if(location.protocol==='file:'){
+    await localScript('data/orbit'+orbId+'.js');
+    const [info,encoded]=window.localOrbit;
+    delete window.localOrbit;
+    meta=info;
+    const binary=atob(encoded), bytes=new Uint8Array(binary.length);
+    for(let i=0;i<bytes.length;i++)bytes[i]=binary.charCodeAt(i);
+    const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    buf=await new Response(stream).arrayBuffer();
+  }else{
+    const [metaRes,binRes]=await Promise.all([
+      fetch(`data/orbit${orbId}_meta.json`),fetch(`data/orbit${orbId}_layers.bin`)
+    ]);
+    if(!metaRes.ok||!binRes.ok)throw Error('Orbit '+orbId+' is missing. Run export_3d_layers.py first.');
+    meta=await metaRes.json();
+    buf=await binRes.arrayBuffer();
+  }
+  if(buf.byteLength!==meta.total_floats*4||String(meta.orbit)!==orbId)throw Error('Incomplete data for '+orbId);
   const f32 = new Float32Array(buf);
   const meshes = {};
 
@@ -737,7 +983,8 @@ async function ensureSingleOrbit(orbId) {
     pts.renderOrder = (def.key === 'terrain_dem') ? 1 : (def.key === 'esa_clouds' ? 2 : 3);
     meshes[def.key] = pts;
   }
-  orbitCache[orbId] = { meta, meshes };
+  const ground=await groundHeights(orbId,meshes.ours_5band.geometry.attributes.aGeo.array);
+  orbitCache[orbId] = { meta, meshes, ground };
   return orbitCache[orbId];
 }
 
@@ -745,17 +992,15 @@ async function loadOrbit(orbId) {
   const loadEl = document.getElementById('loading');
   const loadMsg = document.getElementById('loading-msg');
   loadEl.style.display = 'flex';
-  loadMsg.textContent = orbId === 'mosaic'
-    ? 'Stitching Orbits 39588 + 39589 (Alberta → Atlantic Mosaic)...'
-    : `Loading Orbit ${orbId} 3D atmospheric layers...`;
+  loadMsg.textContent = 'Opening '+views[orbId].title+'…';
 
+  const ids=orbId==='mosaic'?['39588','39589']:[orbId];
+  const entries=[];
+  for(const id of ids)entries.push(await ensureSingleOrbit(id));
   for (const k of Object.keys(activeLayerMeshes)) {
     for (const m of activeLayerMeshes[k]) scene.remove(m);
   }
   activeLayerMeshes = {};
-
-  const ids = orbId === 'mosaic' ? ['39588', '39589'] : [orbId];
-  const entries = await Promise.all(ids.map(ensureSingleOrbit));
 
   const counts = {};
   const st = { ours_5band_full: 0, ours_fast_full: 0, knmi_full: 0, cirrus_full: 0 };
@@ -777,21 +1022,24 @@ async function loadOrbit(orbId) {
 
   buildLayerUI(counts);
   buildCamPresets(orbId);
-  ['40181', '39588', '39589', 'mosaic'].forEach(id => {
+  ['40181', '39588', '39589', 'mosaic', 'blacksummer'].forEach(id => {
     const b = document.getElementById(`btn-orb-${id}`);
     if (b) b.classList.toggle('active', orbId === id);
   });
 
   document.getElementById('hud-orb-title').textContent = orbId === 'mosaic'
     ? '39588 + 39589 Mosaic — Alberta to Atlantic Wildfires (2025-06-03)'
-    : `Orbit ${orbId} — ${entries[0].meta.name}`;
+    : (orbId === 'blacksummer'
+      ? 'Australian Black Summer — 10-Day Peak Mega-Fires (2019-12-28 .. 2020-01-06)'
+      : `Orbit ${orbId} — ${entries[0].meta.name}`);
   document.getElementById('hud-stats').innerHTML =
     `5-Band Clean: <b>${st.ours_5band_full.toLocaleString()}</b> px &nbsp;|&nbsp; ` +
     `Fast: <b>${st.ours_fast_full.toLocaleString()}</b> px<br>` +
     `KNMI L2: <b>${st.knmi_full.toLocaleString()}</b> px &nbsp;|&nbsp; ` +
     `Cirrus Rejected: <b>${st.cirrus_full.toLocaleString()}</b> px`;
 
-  flyToPreset(CAMERA_PRESETS[orbId][0]);
+  openLandscape(orbId,entries);
+  if(!cinema){scienceOrbit=orbId;flyToPreset(CAMERA_PRESETS[orbId][0]);requestPoints()}
   loadEl.style.display = 'none';
 }
 
@@ -829,10 +1077,11 @@ function setColorMode(mode) {
 }
 
 // Event bindings
-document.getElementById('btn-orb-40181').addEventListener('click', () => loadOrbit('40181'));
-document.getElementById('btn-orb-39588').addEventListener('click', () => loadOrbit('39588'));
-document.getElementById('btn-orb-39589').addEventListener('click', () => loadOrbit('39589'));
-document.getElementById('btn-orb-mosaic').addEventListener('click', () => loadOrbit('mosaic'));
+document.getElementById('btn-orb-40181').addEventListener('click', () => switchOrbit('40181'));
+document.getElementById('btn-orb-39588').addEventListener('click', () => switchOrbit('39588'));
+document.getElementById('btn-orb-39589').addEventListener('click', () => switchOrbit('39589'));
+document.getElementById('btn-orb-mosaic').addEventListener('click', () => switchOrbit('mosaic'));
+document.getElementById('btn-orb-blacksummer').addEventListener('click', () => switchOrbit('blacksummer'));
 
 document.getElementById('cmp-5b-cld').addEventListener('click', () => {
   layerState.ours_5band.visible = true;
@@ -905,37 +1154,12 @@ document.getElementById('sl-psize').addEventListener('input', (e) => {
 document.getElementById('chk-coast').addEventListener('change', (e) => { coastGroup.visible = e.target.checked; });
 document.getElementById('chk-grid').addEventListener('change', (e) => { gridGroup.visible = e.target.checked; });
 
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});
-
-// Animation Loop
-let lastTime = performance.now();
-function animate(now) {
-  requestAnimationFrame(animate);
-  const dt = Math.min(0.05, (now - lastTime) * 0.001);
-  lastTime = now;
-
-  if (flyAnim) {
-    flyAnim.t += dt;
-    const u = Math.min(1.0, flyAnim.t / flyAnim.dur);
-    const s = u * u * (3.0 - 2.0 * u); // smoothstep
-    camera.position.lerpVectors(flyAnim.startPos, flyAnim.endPos, s);
-    controls.target.lerpVectors(flyAnim.startLook, flyAnim.endLook, s);
-    if (u >= 1.0) flyAnim = null;
-  }
-  controls.update();
-  renderer.render(scene, camera);
-}
-
-// Boot
-(async () => {
-  await loadCoastlines();
-  await loadOrbit('40181');
-  requestAnimationFrame(animate);
-})();
 </script>
+<script src="globe/night.js?v=1f87b20b75b7"></script>
+<script src="globe/atmosphere.js?v=7fe86ca3dc60"></script>
+<script src="globe/land.js?v=5995f4493cd2"></script>
+<script src="globe/profile.js?v=313f3243a582"></script>
+<script src="globe/controls.js?v=368d204ec05c"></script>
+<script src="globe/wind_player.js?v=6a79838a5880"></script>
 </body>
 </html>

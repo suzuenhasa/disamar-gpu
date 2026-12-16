@@ -353,6 +353,22 @@ inline Band5Index index_band5_l1b(const std::string& l1b_b5_path, float wl_min, 
     return b5;
 }
 
+struct GeoBBox {
+    bool enabled = false;
+    float lat_min = -90.0f, lat_max = 90.0f;
+    float lon_min = -180.0f, lon_max = 180.0f;
+    inline bool contains(float lat, float lon, float pad = 0.0f) const {
+        if (!enabled) return true;
+        if (lat < lat_min - pad || lat > lat_max + pad) return false;
+        if (lon_max > 180.0f) {
+            float lo = (lon < 0.0f) ? (lon + 360.0f) : lon;
+            return (lo >= lon_min - pad && lo <= lon_max + pad);
+        }
+        return (lon >= lon_min - pad && lon <= lon_max + pad);
+    }
+};
+inline GeoBBox g_cli_bbox;
+
 inline OrbitIndex index_s5p_orbit(
     const std::string& l1b_path, const std::string& l2_path, const std::string& cloud_path,
     const met_prof::MetGrid& met_grid,
@@ -459,6 +475,7 @@ inline OrbitIndex index_s5p_orbit(
         for (int sc = 0; sc < ns; ++sc) {
             for (int gx = 0; gx < ng; ++gx) {
                 size_t k = (size_t)sc * ng + gx;
+                if (g_cli_bbox.enabled && !g_cli_bbox.contains(lat[k], lon[k])) continue;
                 float qv = qa[k], hm = alh_m[k], sz = sza[k], vz = vza[k], ao = aod[k], al = alb[k], sp = sp_pa[k];
                 if (bilayer_mode) {
                     // Recover cloudy/discarded pixels (qa < qa_min) for Aerosol-Above-Cloud bi-layer retrieval!
@@ -554,6 +571,7 @@ inline OrbitIndex index_s5p_orbit(
         for (int sc = 0; sc < ns; ++sc) {
             for (int gx = 0; gx < ng; ++gx) {
                 size_t k = (size_t)sc * ng + gx;
+                if (g_cli_bbox.enabled && !g_cli_bbox.contains(lat[k], lon[k])) continue;
                 float sz = sza[k], vz = vza[k];
                 if (!(sz >= 0.0f && sz < 75.0f) || !(vz >= 0.0f && vz < 68.0f)) continue;
                 if (!(lat[k] >= -90.0f && lat[k] <= 90.0f) || !(lon[k] >= -180.0f && lon[k] <= 180.0f)) continue;
@@ -956,13 +974,16 @@ inline bool extract_uv5_from_l1b_cpp(
     sig_out.assign(uv_tot, 1.0f);
     if (uv_probe_out) uv_probe_out->assign((size_t)n_scan * n_gpx6 * 2, NAN);
 
-    // Collect sunlit scanlines (any across-track pixel with SZA < 80 deg)
+    // Collect sunlit scanlines (any across-track pixel with SZA < 80 deg, filtered by --bbox if set!)
     std::vector<int> sunlit_scans;
     sunlit_scans.reserve(n_scan);
     for (int sc = 0; sc < n_scan; ++sc) {
         const float* sz_row = sza3.data() + (size_t)sc * n_gpx3 + col_off;
+        const float* la_row = lat3.data() + (size_t)sc * n_gpx3 + col_off;
+        const float* lo_row = lon3.data() + (size_t)sc * n_gpx3 + col_off;
         for (int g = 0; g < n_gpx6; ++g) {
-            if (std::isfinite(sz_row[g]) && sz_row[g] >= 0.0f && sz_row[g] < 80.0f) {
+            if (std::isfinite(sz_row[g]) && sz_row[g] >= 0.0f && sz_row[g] < 80.0f &&
+                (!g_cli_bbox.enabled || g_cli_bbox.contains(la_row[g], lo_row[g], 0.6f))) {
                 sunlit_scans.push_back(sc);
                 break;
             }

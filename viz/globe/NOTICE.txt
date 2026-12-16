@@ -1,0 +1,53 @@
+NASA Earth Observatory land and topography in earth-detail.js and tiles/
+
+Blue Marble Next Generation, July 2004 base map
+Credit to Reto Stöckli, NASA Earth Observatory (NASA Goddard Space Flight Center)
+https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/
+https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-base/july/world.200407.3x21600x10800.jpg
+
+Blue Marble Next Generation, land topography from GEBCO_08
+https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/topography-bathymetry-maps/
+https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/topography/gebco_08_rev_elev_21600x10800.jpg
+
+The local globe uses a reduced global raster pair and native-resolution
+JPEG tiles. Colour grading, terrain exaggeration, simulated lighting and
+DISAMAR overlays are part of the viewer.
+
+NASA Earth Observatory, Black Marble 2016 grayscale night lights in lights/
+https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/
+Suomi NPP VIIRS, 3 km global GeoTIFF and 500 m tiles A1 through D2.
+The viewer quantizes brightness for display. Colour, halos and fine glints
+are artistic effects. These lights are independent of the aerosol retrievals.
+
+Earth maps in earth.js
+
+Solar System Scope, https://www.solarsystemscope.com/textures/
+Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+Day, night and combined elevation, roughness and clouds maps as resized and
+merged for the Three.js example https://threejs.org/examples/webgpu_tsl_earth.html
+These are encoded for local viewing. The cinematic renderer adds lighting,
+colour grading and layers reconstructed from the orbit files.
+
+Three.js r169 and OrbitControls, bundled and minified in three.js
+https://github.com/mrdoob/three.js/tree/r169
+The MIT License
+
+Copyright © 2010-2024 three.js authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

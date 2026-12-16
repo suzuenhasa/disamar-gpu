@@ -57,3 +57,12 @@ echo "[build] ${NVCC} -O3 -std=c++17 -arch=${CUDA_ARCH} -> ${OUT_DIR}/disamar-sw
   -lcublas -lpthread \
   -o "${OUT_DIR}/disamar-swath-gpu"
 echo "[build] OK: ${OUT_DIR}/disamar-swath-gpu"
+
+if [[ -n "${HDF5_INC}" && -n "${HDF5_LIB}" && -f "${SWATH_DIR}/cuda/wind_advect_gpu.cu" ]]; then
+  echo "[build] ${NVCC} -O3 -std=c++17 -arch=${CUDA_ARCH} -> ${OUT_DIR}/wind-advect-gpu"
+  "${NVCC}" -O3 -std=c++17 -arch="${CUDA_ARCH}" \
+    "${SWATH_DIR}/cuda/wind_advect_gpu.cu" \
+    "-I${HDF5_INC}" "-L${HDF5_LIB}" "-Xlinker" "-rpath,${HDF5_LIB}" -lhdf5 -lz \
+    -o "${OUT_DIR}/wind-advect-gpu"
+  echo "[build] OK: ${OUT_DIR}/wind-advect-gpu"
+fi

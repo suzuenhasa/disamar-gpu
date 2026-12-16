@@ -20,10 +20,14 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <deque>
 #include <atomic>
 #include <algorithm>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef HAVE_S3_VFD
 #include <curl/curl.h>
@@ -193,11 +197,24 @@ struct SharedPageSlot {
     std::vector<uint8_t> data;
 };
 
+struct PageKey {
+    std::string url;
+    uint64_t page_idx;
+    bool operator==(const PageKey& o) const { return page_idx == o.page_idx && url == o.url; }
+};
+struct PageKeyHash {
+    size_t operator()(const PageKey& k) const {
+        return std::hash<std::string>{}(k.url) ^ (std::hash<uint64_t>{}(k.page_idx) * 11400714819323198485ull);
+    }
+};
+
 struct SharedPageCache {
-    static constexpr size_t MAX_SLOTS = 32; // 32 x 8 MB = 256 MB RAM max across entire process!
+    static constexpr size_t MAX_SLOTS = 64; // 64 x 8 MB = 512 MB RAM max across entire process!
     std::mutex mtx;
+    std::condition_variable cv;
     uint64_t tick = 0;
     std::vector<SharedPageSlot> slots;
+    std::unordered_set<PageKey, PageKeyHash> inflight;
     SharedPageCache() : slots(MAX_SLOTS) {}
 };
 
@@ -205,6 +222,12 @@ inline SharedPageCache& shared_cache() {
     static SharedPageCache c;
     return c;
 }
+
+struct StreamCursor {
+    uint64_t last_pg = UINT64_MAX;
+    uint64_t touch = 0;
+    int streak = 0;
+};
 
 struct S3VfdFile {
     H5FD_t pub; // MUST be first field for HDF5 VFL!
@@ -219,12 +242,24 @@ struct S3VfdFile {
     uint64_t n_gets = 0;
     uint64_t n_hits = 0;
     uint64_t bytes_fetched = 0;
+    StreamCursor streams[4];
+    uint64_t stream_tick = 0;
     CURL* curl = nullptr;
     std::mutex curl_mtx;
 };
 
 inline std::atomic<uint64_t>& global_s3_gets()  { static std::atomic<uint64_t> v{0}; return v; }
 inline std::atomic<uint64_t>& global_s3_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+
+struct UrlFetchStats {
+    uint64_t gets = 0;
+    uint64_t bytes = 0;
+};
+inline std::mutex& url_stats_mtx() { static std::mutex m; return m; }
+inline std::unordered_map<std::string, UrlFetchStats>& url_stats_map() {
+    static std::unordered_map<std::string, UrlFetchStats> m;
+    return m;
+}
 
 inline size_t curl_write_vec(void* ptr, size_t size, size_t nmemb, void* userdata) {
     size_t n = size * nmemb;
@@ -279,7 +314,16 @@ inline bool s3_http_head_size(S3VfdFile* f, uint64_t& out_size) {
     return false;
 }
 
-inline bool s3_http_get_range(S3VfdFile* f, uint64_t off, uint64_t len, std::vector<uint8_t>& out) {
+inline bool s3_http_get_range_raw(
+    CURL* curl,
+    const std::string& url,
+    const std::string& host,
+    const std::string& canonical_uri,
+    bool use_sigv4,
+    uint64_t off,
+    uint64_t len,
+    std::vector<uint8_t>& out)
+{
     if (len == 0) { out.clear(); return true; }
     const auto& creds = get_creds();
     char range_hdr[96];
@@ -289,45 +333,164 @@ inline bool s3_http_get_range(S3VfdFile* f, uint64_t off, uint64_t len, std::vec
     for (int attempt = 0; attempt < 4; ++attempt) {
         out.clear();
         out.reserve(len);
-        curl_easy_reset(f->curl);
-        curl_easy_setopt(f->curl, CURLOPT_URL, f->url.c_str());
-        curl_easy_setopt(f->curl, CURLOPT_WRITEFUNCTION, curl_write_vec);
-        curl_easy_setopt(f->curl, CURLOPT_WRITEDATA, &out);
-        curl_easy_setopt(f->curl, CURLOPT_CONNECTTIMEOUT, 20L);
-        curl_easy_setopt(f->curl, CURLOPT_TIMEOUT, 120L);
-        curl_easy_setopt(f->curl, CURLOPT_TCP_KEEPALIVE, 1L);
-        curl_easy_setopt(f->curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_reset(curl);
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_vec);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
         struct curl_slist* hdrs = nullptr;
         hdrs = curl_slist_append(hdrs, range_hdr);
-        if (f->use_sigv4 && !creds.access_key.empty()) {
+        if (use_sigv4 && !creds.access_key.empty()) {
             std::string amz_date, payload_hash, auth;
-            sign_aws_v4("GET", f->host, f->canonical_uri, creds, amz_date, payload_hash, auth);
+            sign_aws_v4("GET", host, canonical_uri, creds, amz_date, payload_hash, auth);
             hdrs = curl_slist_append(hdrs, ("x-amz-date: " + amz_date).c_str());
             hdrs = curl_slist_append(hdrs, ("x-amz-content-sha256: " + payload_hash).c_str());
             hdrs = curl_slist_append(hdrs, ("Authorization: " + auth).c_str());
         }
-        curl_easy_setopt(f->curl, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
 
-        CURLcode rc = curl_easy_perform(f->curl);
+        CURLcode rc = curl_easy_perform(curl);
         long http_code = 0;
-        curl_easy_getinfo(f->curl, CURLINFO_RESPONSE_CODE, &http_code);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
         curl_slist_free_all(hdrs);
 
         if (rc == CURLE_OK && (http_code == 206 || http_code == 200) && out.size() >= len) {
-            f->n_gets++;
-            f->bytes_fetched += out.size();
             global_s3_gets().fetch_add(1, std::memory_order_relaxed);
             global_s3_bytes().fetch_add(out.size(), std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> sm(url_stats_mtx());
+                auto& st = url_stats_map()[url];
+                st.gets++;
+                st.bytes += out.size();
+            }
             return true;
         }
         if (attempt == 3) {
             fprintf(stderr, "[S3-VFD] GET %s failed for %s: curl=%d (%s) http=%ld got=%zu/%llu\n",
-                    range_hdr, f->url.c_str(), (int)rc, curl_easy_strerror(rc), http_code,
+                    range_hdr, url.c_str(), (int)rc, curl_easy_strerror(rc), http_code,
                     out.size(), (unsigned long long)len);
         }
     }
     return false;
+}
+
+inline bool s3_http_get_range(S3VfdFile* f, uint64_t off, uint64_t len, std::vector<uint8_t>& out) {
+    bool ok = s3_http_get_range_raw(f->curl, f->url, f->host, f->canonical_uri, f->use_sigv4, off, len, out);
+    if (ok) {
+        f->n_gets++;
+        f->bytes_fetched += out.size();
+    }
+    return ok;
+}
+
+// Persistent 5-thread parallel S3 Range prefetch pool (saturates full bandwidth on sequential streams!)
+struct PrefetchTask {
+    std::string url, host, canonical_uri;
+    bool use_sigv4 = true;
+    uint64_t page_idx = 0;
+    uint64_t p_start = 0;
+    uint64_t p_len = 0;
+};
+
+struct S3PrefetchPool {
+    std::mutex q_mtx;
+    std::condition_variable q_cv;
+    std::deque<PrefetchTask> queue;
+    std::vector<std::thread> workers;
+    bool stopping = false;
+    int n_threads = 6;
+
+    S3PrefetchPool() {
+        if (const char* env_t = getenv("DISAMAR_S3_THREADS")) {
+            int v = atoi(env_t);
+            if (v >= 0 && v <= 12) n_threads = v;
+        }
+        workers.reserve(n_threads);
+        for (int i = 0; i < n_threads; ++i) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~S3PrefetchPool() {
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            stopping = true;
+        }
+        q_cv.notify_all();
+        for (auto& t : workers) if (t.joinable()) t.join();
+    }
+
+    void worker_loop() {
+        CURL* curl = curl_easy_init();
+        if (!curl) return;
+        auto& sc = shared_cache();
+        while (true) {
+            PrefetchTask task;
+            {
+                std::unique_lock<std::mutex> lk(q_mtx);
+                q_cv.wait(lk, [this]() { return stopping || !queue.empty(); });
+                if (stopping && queue.empty()) break;
+                task = std::move(queue.front());
+                queue.pop_front();
+            }
+            std::vector<uint8_t> fetched;
+            bool ok = s3_http_get_range_raw(curl, task.url, task.host, task.canonical_uri,
+                                            task.use_sigv4, task.p_start, task.p_len, fetched);
+            {
+                std::lock_guard<std::mutex> lk(sc.mtx);
+                if (ok) {
+                    int lru_slot = 0;
+                    uint64_t min_tick = UINT64_MAX;
+                    for (int i = 0; i < (int)sc.slots.size(); ++i) {
+                        if (sc.slots[i].page_idx == task.page_idx && sc.slots[i].url == task.url) {
+                            lru_slot = i; break;
+                        }
+                        if (sc.slots[i].page_idx == UINT64_MAX) { lru_slot = i; break; }
+                        if (sc.slots[i].lru_tick < min_tick) { min_tick = sc.slots[i].lru_tick; lru_slot = i; }
+                    }
+                    sc.slots[lru_slot].url       = task.url;
+                    sc.slots[lru_slot].page_idx  = task.page_idx;
+                    sc.slots[lru_slot].valid_len = fetched.size();
+                    sc.slots[lru_slot].lru_tick  = ++sc.tick;
+                    sc.slots[lru_slot].data.swap(fetched);
+                }
+                sc.inflight.erase(PageKey{task.url, task.page_idx});
+            }
+            sc.cv.notify_all();
+        }
+        curl_easy_cleanup(curl);
+    }
+
+    void maybe_prefetch(const S3VfdFile* f, uint64_t next_pg) {
+        if (n_threads <= 0) return;
+        uint64_t p_start = next_pg * f->page_size;
+        if (p_start >= (uint64_t)f->eof) return;
+        uint64_t p_len = std::min((uint64_t)f->page_size, (uint64_t)f->eof - p_start);
+        auto& sc = shared_cache();
+        PageKey pk{f->url, next_pg};
+        {
+            std::lock_guard<std::mutex> lk(sc.mtx);
+            for (const auto& s : sc.slots) {
+                if (s.page_idx == next_pg && s.url == f->url) return; // already cached
+            }
+            if (sc.inflight.count(pk)) return; // already in-flight
+            sc.inflight.insert(pk);
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            queue.push_back(PrefetchTask{f->url, f->host, f->canonical_uri, f->use_sigv4, next_pg, p_start, p_len});
+        }
+        q_cv.notify_one();
+    }
+};
+
+inline S3PrefetchPool& prefetch_pool() {
+    static S3PrefetchPool pool;
+    return pool;
 }
 
 // ---------- HDF5 VFL callbacks ----------
@@ -400,8 +563,8 @@ inline H5FD_t* vfd_open(const char* name, unsigned flags, hid_t /*fapl*/, haddr_
     // Basename for concise telemetry
     size_t bpos = f->orig_url.find_last_of('/');
     std::string bname = (bpos != std::string::npos) ? f->orig_url.substr(bpos + 1) : f->orig_url;
-    printf("[S3-VFD] Opened zero-disk stream %s (%.1f MB remote, %zu MB coalesced pages, 0.00 GB disk)\n",
-           bname.c_str(), sz / (1024.0 * 1024.0), std::max<size_t>(1, (f->page_size + 524288) / (1024 * 1024)));
+    printf("[S3-VFD] Opened zero-disk stream %s (%.1f MB remote, %zu MB pages x %d prefetch threads, 0.00 GB disk)\n",
+           bname.c_str(), sz / (1024.0 * 1024.0), std::max<size_t>(1, (f->page_size + 524288) / (1024 * 1024)), prefetch_pool().n_threads);
     return reinterpret_cast<H5FD_t*>(f);
 }
 
@@ -410,11 +573,20 @@ inline herr_t vfd_close(H5FD_t* _file) {
     if (!f) return 0;
     size_t bpos = f->orig_url.find_last_of('/');
     std::string bname = (bpos != std::string::npos) ? f->orig_url.substr(bpos + 1) : f->orig_url;
-    double dl_mb  = f->bytes_fetched / (1024.0 * 1024.0);
+    uint64_t tot_gets = f->n_gets, tot_bytes = f->bytes_fetched;
+    {
+        std::lock_guard<std::mutex> sm(url_stats_mtx());
+        auto it = url_stats_map().find(f->url);
+        if (it != url_stats_map().end()) {
+            tot_gets = std::max(tot_gets, it->second.gets);
+            tot_bytes = std::max(tot_bytes, it->second.bytes);
+        }
+    }
+    double dl_mb  = tot_bytes / (1024.0 * 1024.0);
     double tot_mb = (double)f->eof / (1024.0 * 1024.0);
     double pct    = (tot_mb > 0.0) ? (100.0 * dl_mb / tot_mb) : 0.0;
     printf("[S3-VFD] Closed %s | %llu HTTP GETs, %.1f / %.1f MB streamed (%.1f%% of file, %.1f%% traffic saved, 0.00 GB disk!)\n",
-           bname.c_str(), (unsigned long long)f->n_gets, dl_mb, tot_mb, pct, std::max(0.0, 100.0 - pct));
+           bname.c_str(), (unsigned long long)tot_gets, dl_mb, tot_mb, pct, std::max(0.0, 100.0 - pct));
     if (f->curl) curl_easy_cleanup(f->curl);
     delete f;
     return 0;
@@ -466,11 +638,47 @@ inline herr_t vfd_read(H5FD_t* _file, H5FD_mem_t, hid_t, haddr_t addr, size_t si
         uint64_t pg = cur / f->page_size;
         size_t pg_off = (size_t)(cur % f->page_size);
 
-        // 1. Check shared process-wide LRU cache under short lock
+        // Multi-stream sequential read-ahead detector (4 independent cursors so interleaved
+        // HDF5 datasets: radiance / radiance_noise / quality_level each keep streaming in parallel!)
+        {
+            int match = -1;
+            int oldest = 0;
+            uint64_t min_touch = UINT64_MAX;
+            for (int si = 0; si < 4; ++si) {
+                uint64_t lp = f->streams[si].last_pg;
+                if (lp != UINT64_MAX && pg >= lp && pg <= lp + 2) {
+                    match = si;
+                    break;
+                }
+                if (f->streams[si].touch < min_touch) {
+                    min_touch = f->streams[si].touch;
+                    oldest = si;
+                }
+            }
+            if (match >= 0) {
+                auto& c = f->streams[match];
+                c.touch = ++f->stream_tick;
+                if (pg > c.last_pg) {
+                    c.streak = std::min(16, c.streak + 1);
+                    c.last_pg = pg;
+                    int depth = std::min(6, c.streak + 1);
+                    auto& pool = prefetch_pool();
+                    for (int d = 1; d <= depth; ++d) pool.maybe_prefetch(f, pg + (uint64_t)d);
+                }
+            } else {
+                f->streams[oldest] = StreamCursor{pg, ++f->stream_tick, 0};
+            }
+        }
+
+        // 1. Check shared process-wide LRU cache (waiting cleanly if a prefetch worker is already fetching pg!)
         bool got_hit = false;
         size_t take = 0;
+        PageKey pk{f->url, pg};
         {
-            std::lock_guard<std::mutex> lk(sc.mtx);
+            std::unique_lock<std::mutex> lk(sc.mtx);
+            while (sc.inflight.count(pk)) {
+                sc.cv.wait(lk);
+            }
             for (int i = 0; i < (int)sc.slots.size(); ++i) {
                 if (sc.slots[i].page_idx == pg && sc.slots[i].url == f->url) {
                     sc.slots[i].lru_tick = ++sc.tick;
@@ -482,6 +690,7 @@ inline herr_t vfd_read(H5FD_t* _file, H5FD_mem_t, hid_t, haddr_t addr, size_t si
                     break;
                 }
             }
+            if (!got_hit) sc.inflight.insert(pk);
         }
         if (got_hit) {
             if (take == 0) { memset(dst, 0, rem); break; }
@@ -493,22 +702,30 @@ inline herr_t vfd_read(H5FD_t* _file, H5FD_mem_t, hid_t, haddr_t addr, size_t si
         uint64_t p_start = pg * f->page_size;
         uint64_t p_len = std::min((uint64_t)f->page_size, (uint64_t)f->eof - p_start);
         std::vector<uint8_t> fetched;
+        bool ok_fetch = false;
         {
             std::lock_guard<std::mutex> clk(f->curl_mtx);
-            if (!s3_http_get_range(f, p_start, p_len, fetched)) {
-                return -1;
+            ok_fetch = s3_http_get_range(f, p_start, p_len, fetched);
+        }
+        if (!ok_fetch) {
+            {
+                std::lock_guard<std::mutex> lk(sc.mtx);
+                sc.inflight.erase(pk);
             }
+            sc.cv.notify_all();
+            return -1;
         }
         size_t avail = (pg_off < fetched.size()) ? (fetched.size() - pg_off) : 0;
         take = std::min(rem, avail);
         if (take > 0) memcpy(dst, fetched.data() + pg_off, take);
 
-        // 3. Insert into shared LRU cache
+        // 3. Insert into shared LRU cache & release inflight
         {
             std::lock_guard<std::mutex> lk(sc.mtx);
             int lru_slot = 0;
             uint64_t min_tick = UINT64_MAX;
             for (int i = 0; i < (int)sc.slots.size(); ++i) {
+                if (sc.slots[i].page_idx == pg && sc.slots[i].url == f->url) { lru_slot = i; break; }
                 if (sc.slots[i].page_idx == UINT64_MAX) { lru_slot = i; break; }
                 if (sc.slots[i].lru_tick < min_tick) { min_tick = sc.slots[i].lru_tick; lru_slot = i; }
             }
@@ -517,7 +734,9 @@ inline herr_t vfd_read(H5FD_t* _file, H5FD_mem_t, hid_t, haddr_t addr, size_t si
             sc.slots[lru_slot].valid_len = fetched.size();
             sc.slots[lru_slot].lru_tick  = ++sc.tick;
             sc.slots[lru_slot].data.swap(fetched);
+            sc.inflight.erase(pk);
         }
+        sc.cv.notify_all();
 
         if (take == 0) { memset(dst, 0, rem); break; }
         dst += take; cur += take; rem -= take;

@@ -220,9 +220,13 @@ inline bool extract_band4_o4(
 
     std::vector<int> sunlit;
     for (int sc = 0; sc < ns; ++sc) {
-        for (int g = 0; g < ng4; g += 8) {
-            float sz = sza4[(size_t)sc * ng4 + g];
-            if (sz >= 0.0f && sz < 78.0f) { sunlit.push_back(sc); break; }
+        for (int g = 0; g < ng4; g += 4) {
+            size_t k = (size_t)sc * ng4 + g;
+            float sz = sza4[k];
+            if (sz >= 0.0f && sz < 78.0f &&
+                (!s5p_h5::g_cli_bbox.enabled || s5p_h5::g_cli_bbox.contains(lat4[k], lon4[k], 0.6f))) {
+                sunlit.push_back(sc); break;
+            }
         }
     }
 
@@ -404,8 +408,12 @@ inline bool extract_band7_swir(
     std::vector<int> sunlit;
     for (int sc = 0; sc < ns; ++sc) {
         for (int g = 0; g < ng7; g += 4) {
-            float sz = sza7[(size_t)sc * ng7 + g];
-            if (sz >= 0.0f && sz < 78.0f) { sunlit.push_back(sc); break; }
+            size_t k = (size_t)sc * ng7 + g;
+            float sz = sza7[k];
+            if (sz >= 0.0f && sz < 78.0f &&
+                (!s5p_h5::g_cli_bbox.enabled || s5p_h5::g_cli_bbox.contains(lat7[k], lon7[k], 0.6f))) {
+                sunlit.push_back(sc); break;
+            }
         }
     }
 
